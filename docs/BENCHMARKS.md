@@ -2,40 +2,54 @@
 
 **环境**: Apple M5, macOS, Go 1.27 darwin/arm64（不同轮次硬件/编译器版本不同，只做相对比较）
 
+2026-11-24 刷新：0.1.0-32…35（C2 队列收敛）与 0.1.0-36（C4 大小预算）之后的数字。
+async 行的 allocs 从 4 升到 8 是 `handlerkit.Queue` 的发送路径代价
+（读写锁 + closing 检查 + 统一丢弃记账），换取四套手写骨架的删除与
+锁外上报纪律的结构性保证。基准经测试二进制直跑（`go test` 会把
+stderr 的丢弃报告中继进 stdout 扰动读数）。
+
 ## Handler 开销
 
 | Handler | ns/op | B/op | allocs/op |
 |---------|-------|------|-----------|
-| StdoutHandler (JSON) | 912 | 801 | 13 |
-| StdoutHandler (Console) | 446 | 209 | 2 |
-| StdoutHandler (WithAttrs) | 1026 | 958 | 16 |
-| SamplingHandler (pass) | 764 | 691 | 9 |
-| SamplingHandler (drop) | 153 | 0 | 0 |
-| MetricsHandler | 1047 | 800 | 13 |
-| ContextExtractor | 930 | 847 | 14 |
-| AsyncHandler | 295 | 328 | 4 |
+| StdoutHandler (JSON) | 1026 | 780 | 13 |
+| StdoutHandler (Console) | 450 | 183 | 1 |
+| StdoutHandler (WithAttrs) | 1051 | 911 | 16 |
+| SamplingHandler (pass) | 783 | 812 | 9 |
+| SamplingHandler (drop) | 160 | 0 | 0 |
+| MetricsHandler | 982 | 957 | 13 |
+| ContextExtractor | 1033 | 988 | 14 |
+| AsyncHandler | 323 | 460 | 8 |
+| AsyncHandler (LargeBuffer, 10000) | 308 | 456 | 7 |
+| HandlerChain (Sampling→Async→Stdout) | 336 | 473 | 8 |
+
+Stdout/File 的 `MaxRecordBytes` 预算（0.1.0-36）默认关闭（0 = 不限），
+对上表零影响；启用后 JSON 行多一次长度比较，超限记录才付裁剪成本。
 
 ## SafeMultiHandler
 
 顺序分发（0.1.0-17 起 ≥4 handler 不再 goroutine-per-record fanout——
-旧路径 10.8–28.6µs/op 且 3 倍波动，见 CHANGELOG）：
+旧路径 10.8–28.6µs/op 且 3 倍波动，见 CHANGELOG；0.1.0-25 起单
+handler 链也经 safeMulti，panic 遏制与链长无关）：
 
 | 配置 | ns/op | B/op | allocs/op |
 |------|-------|------|-----------|
-| 2 handlers | 1746 | 1542 | 26 |
-| 4 handlers | 3285 | 3028 | 52 |
-| 2 handlers (parallel) | 558 | 1666 | 26 |
+| 2 handlers | 1803 | 1872 | 26 |
+| 4 handlers | 3382 | 3643 | 52 |
+| 2 handlers (parallel) | 567 | 1510 | 26 |
 
 ## 并行吞吐
 
 | Handler | ns/op | B/op | allocs/op |
 |---------|-------|------|-----------|
-| StdoutHandler JSON (parallel) | 386 | 916 | 13 |
+| StdoutHandler JSON (parallel) | 386 | 849 | 13 |
 
 ## 运行基准
 
 ```bash
-go test -bench=. -benchmem -run=^$ ./...
+go test -bench=. -benchmem -run='^$' ./...
+# async 系基准的丢弃报告写 stderr;要干净读数用二进制直跑:
+go test -c -o /tmp/m.test . && /tmp/m.test -test.bench='Async' -test.benchmem -test.run='^$' 2>/dev/null
 ```
 
 Benchmarks vary by hardware. Use relative comparisons, not absolute values.

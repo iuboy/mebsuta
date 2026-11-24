@@ -265,7 +265,13 @@ func BenchmarkAsyncHandler_LargeBuffer(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	h := WithAsync(inner, AsyncConfig{BufferSize: 65536})
+	// 0.1.0-25 起越界 BufferSize 以 *ConfigError 拒绝;此前的 65536 会被
+	// WithAsync 兼容包装静默回退,基准量到的是裸 inner handler。上限取
+	// MaxAsyncBufferSize,并经 New* 构造让配置错误可见。
+	h, err := NewAsyncHandler(inner, AsyncConfig{BufferSize: MaxAsyncBufferSize})
+	if err != nil {
+		b.Fatal(err)
+	}
 	logger := slog.New(h)
 
 	b.ResetTimer()
