@@ -63,6 +63,10 @@ type contractJSONHandler struct {
 	attrs []slog.Attr
 	group string
 	loc   *time.Location // 日志时间展示时区，nil 时用 UTC
+	// maxBytes 是单条记录编码后的大小预算（C4，0 = 不限）：值级预
+	// 裁剪保留其余属性，编码后仍超限则 attributes 替换为 _truncated
+	// 标记、消息截断（与 database.applyRecordLimit 同一语义）。
+	maxBytes int
 }
 
 // jsonEntry 是日志记录的 JSON 输出结构。
@@ -78,9 +82,15 @@ type jsonEntry struct {
 }
 
 // newContractJSONHandler 返回向 w 写稳定契约 JSON 的 slog.Handler。
-// loc 控制 "time" 字段的时区；nil 默认 UTC。
+// loc 控制 "time" 字段的时区；nil 默认 UTC。不设大小预算——需要
+// 预算的构造路径（newInnerHandler）用 newContractJSONHandlerBudget。
 func newContractJSONHandler(w io.Writer, loc *time.Location) slog.Handler {
-	return &contractJSONHandler{w: w, mu: &sync.Mutex{}, loc: loc}
+	return newContractJSONHandlerBudget(w, loc, 0)
+}
+
+// newContractJSONHandlerBudget 是带单条记录大小预算（C4）的构造形态。
+func newContractJSONHandlerBudget(w io.Writer, loc *time.Location, maxRecordBytes int) slog.Handler {
+	return &contractJSONHandler{w: w, mu: &sync.Mutex{}, loc: loc, maxBytes: maxRecordBytes}
 }
 
 func (h *contractJSONHandler) Enabled(context.Context, slog.Level) bool {
@@ -171,6 +181,15 @@ func (h *contractJSONHandler) Handle(_ context.Context, r slog.Record) error {
 	// LevelName,与 console/syslog/mbta/otlp 同源。
 	level := LevelName(r.Level)
 
+	// C4 值级预裁剪：单个超预算的字符串值截到预算内，保留其余属性。
+	// 嵌套 map/结构体等不可测载荷不做值级裁剪——由编码后的全量兜底
+	// 处理。
+	if h.maxBytes > 0 {
+		if budgetAttrStrings(attributes, h.maxBytes) {
+			truncated = true
+		}
+	}
+
 	// 保留的省略标记（与 syslog handler 的 _truncated PARAM-NAME 对应）：
 	// 某属性被数量/深度上限丢弃或某键被长度上限截断，attributes 因此不
 	// 完整。发生截断时，用户恰好命名为 _truncated 的属性会被覆盖
@@ -215,6 +234,25 @@ func (h *contractJSONHandler) Handle(_ context.Context, r slog.Record) error {
 		}
 	}
 
+	// C4 全量兜底：值级预裁剪后仍超预算（多条中型属性、或不可测的
+	// 嵌套载荷）——attributes 整体替换为 _truncated 标记、消息 UTF-8
+	// 安全截断到放得下（与 database.applyRecordLimit 同一语义）。
+	// 减半循环吸收 JSON 转义膨胀：控制字符经 \u00XX 每字节可放大 6 倍，
+	// 按原始字节长截断不能保证编码后放得下。
+	if h.maxBytes > 0 && je.buf.Len()-1 > h.maxBytes {
+		entry.Attributes = map[string]any{"_truncated": true}
+		for {
+			je.buf.Reset()
+			if err := je.enc.Encode(entry); err != nil {
+				return err // 不可达：标记 map 与纯字符串都是可编码值
+			}
+			if je.buf.Len()-1 <= h.maxBytes || entry.Message == "" {
+				break
+			}
+			entry.Message = textutil.TruncateUTF8(entry.Message, len(entry.Message)/2)
+		}
+	}
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	_, err := h.w.Write(je.buf.Bytes())
@@ -245,13 +283,32 @@ func (h *contractJSONHandler) fallbackEntry(r slog.Record, level, eventType, act
 	}
 }
 
+// budgetAttrStrings 是 C4 的值级预裁剪：超过预算一半的字符串值截到
+// 一半预算（UTF-8 安全、带 "..." 标记）。一半而非全额——单值即便
+// 压到预算内，与任何其他字段共存时仍会越界；留出一半给其余内容，
+// 常见场景（一条巨型属性 + 若干小属性）得以整体保留。嵌套 map/
+// 结构体等不可测载荷不做值级裁剪——编码后的全量兜底处理它们。
+// 返回是否发生了裁剪，调用方把它并入 _truncated 标记。
+func budgetAttrStrings(attributes map[string]any, maxBytes int) bool {
+	limit := maxBytes / 2
+	trimmed := false
+	for k, v := range attributes {
+		if s, ok := v.(string); ok && len(s) > limit {
+			attributes[k] = textutil.TruncateUTF8(s, limit)
+			trimmed = true
+		}
+	}
+	return trimmed
+}
+
 func (h *contractJSONHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	next := &contractJSONHandler{
-		w:     h.w,
-		mu:    h.mu,
-		attrs: make([]slog.Attr, 0, len(h.attrs)+len(attrs)),
-		group: h.group,
-		loc:   h.loc,
+		w:        h.w,
+		mu:       h.mu,
+		attrs:    make([]slog.Attr, 0, len(h.attrs)+len(attrs)),
+		group:    h.group,
+		loc:      h.loc,
+		maxBytes: h.maxBytes,
 	}
 	next.attrs = append(next.attrs, h.attrs...)
 	if h.group == "" {
@@ -275,11 +332,12 @@ func (h *contractJSONHandler) WithGroup(name string) slog.Handler {
 		group = h.group + "." + name
 	}
 	return &contractJSONHandler{
-		w:     h.w,
-		mu:    h.mu,
-		attrs: append([]slog.Attr(nil), h.attrs...),
-		group: group,
-		loc:   h.loc,
+		w:        h.w,
+		mu:       h.mu,
+		attrs:    append([]slog.Attr(nil), h.attrs...),
+		group:    group,
+		loc:      h.loc,
+		maxBytes: h.maxBytes,
 	}
 }
 

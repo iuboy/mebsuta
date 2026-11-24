@@ -113,6 +113,8 @@ Optional top-level keys:
 
 当 attributes 因数量上限、键长上限或嵌套深度上限被丢弃/截断时，JSON 输出在 `attributes._truncated` 写入 `true` 作为缺省标记（与 syslog handler 的 `_truncated` PARAM-NAME 对齐）；未发生截断时该键不存在。
 
+**单条记录大小预算（0.1.0-36 起）**：`StdoutConfig`/`FileConfig` 的 `MaxRecordBytes`（0 = 不限，默认）限制单条记录编码后的大小。JSON 路径两级兜底——超预算一半的字符串值先被 UTF-8 安全截断（标记置位、其余属性保留）；编码后仍超限时 attributes 整体替换为 `{"_truncated":true}`、消息截断，行保证不超预算。console 路径超限行文本截断并追加 `[truncated]` 标记。
+
 ### JSON Schema
 
 Canonical log record shape:

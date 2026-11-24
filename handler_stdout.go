@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/iuboy/mebsuta/internal/handlerkit"
+	"github.com/iuboy/mebsuta/internal/textutil"
 )
 
 // StdoutHandler 将日志记录写入 stdout。
@@ -34,7 +35,7 @@ func newStdoutHandlerWithWriter(w io.Writer, cfg StdoutConfig) (*StdoutHandler, 
 		handlerCore: newHandlerCore(),
 		cfg:         cfg,
 	}
-	h.inner = newInnerHandler(w, EncodingType(cfg.Format), replaceAttr(cfg.Timezone), cfg.Timezone)
+	h.inner = newInnerHandler(w, EncodingType(cfg.Format), replaceAttr(cfg.Timezone), cfg.Timezone, cfg.MaxRecordBytes)
 	return h, nil
 }
 
@@ -120,15 +121,45 @@ func replaceAttr(loc *time.Location) func([]string, slog.Attr) slog.Attr {
 // 级别过滤由外层 handler 完成，因此内层 handler 接受所有级别。
 // replaceAttr 转发给 TextHandler（用于 console 时区转换）。
 // loc 转发给 contractJSONHandler（用于 JSON 时区转换）。
-func newInnerHandler(w io.Writer, format EncodingType, replaceAttr func([]string, slog.Attr) slog.Attr, loc *time.Location) slog.Handler {
+// maxRecordBytes 是单条记录编码后的大小预算（C4，0 = 不限）：JSON
+// 路径在 contractJSONHandler 内以结构化 _truncated 标记完成；console
+// 路径经 budgetLineWriter 文本截断。
+func newInnerHandler(w io.Writer, format EncodingType, replaceAttr func([]string, slog.Attr) slog.Attr, loc *time.Location, maxRecordBytes int) slog.Handler {
 	opts := &slog.HandlerOptions{
 		Level:       slog.LevelDebug, // 级别过滤由外层 handler 控制
 		ReplaceAttr: replaceAttr,
 	}
 	switch format {
 	case Console:
-		return slog.NewTextHandler(w, opts)
+		return slog.NewTextHandler(newBudgetLineWriter(w, maxRecordBytes), opts)
 	default:
-		return newContractJSONHandler(w, loc)
+		return newContractJSONHandlerBudget(w, loc, maxRecordBytes)
 	}
+}
+
+// budgetLineWriter 对单条 console 文本行做大小预算（C4）。slog 的
+// TextHandler 每条记录恰好一次 Write（整行），因此按 Write 粒度预算
+// 即按记录粒度。超限行 UTF-8 安全截断并追加 [truncated] 标记——
+// 文本行截断后仍是合法文本；JSON 路径的同语义预算在
+// contractJSONHandler 内完成（结构化标记，不破坏 JSON）。
+type budgetLineWriter struct {
+	w   io.Writer
+	max int // 0 = 不限
+}
+
+func newBudgetLineWriter(w io.Writer, max int) *budgetLineWriter {
+	return &budgetLineWriter{w: w, max: max}
+}
+
+func (b *budgetLineWriter) Write(p []byte) (int, error) {
+	if b.max > 0 && len(p) > b.max {
+		const marker = " [truncated]\n"
+		line := p
+		if line[len(line)-1] == '\n' {
+			line = line[:len(line)-1]
+		}
+		cut := textutil.TruncateUTF8(string(line), b.max-len(marker))
+		p = []byte(cut + marker)
+	}
+	return b.w.Write(p)
 }

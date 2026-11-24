@@ -33,7 +33,7 @@ func NewFileHandler(rotateCfg filerotate.Config, cfg FileConfig) (*FileHandler, 
 		return nil, fmt.Errorf("mebsuta: %w", err)
 	}
 
-	inner := newInnerHandler(w, EncodingType(cfg.Format), replaceAttr(cfg.Timezone), cfg.Timezone)
+	inner := newInnerHandler(w, EncodingType(cfg.Format), replaceAttr(cfg.Timezone), cfg.Timezone, cfg.MaxRecordBytes)
 
 	h := &FileHandler{
 		handlerCore: newHandlerCore(),

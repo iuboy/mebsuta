@@ -33,7 +33,25 @@ const (
 	DefaultSamplingInitial    = 100
 	DefaultSamplingThereafter = 10
 	DefaultSamplingWindow     = time.Second
+
+	// recordBytesCap 钳制 StdoutConfig/FileConfig.MaxRecordBytes 的
+	// 上限（C4：编码层大小预算）。与 database.MaxRecordBytesCap 同值
+	// ——单条记录的常驻内存上界不应随调用方失误而无界。
+	recordBytesCap = 8 * 1024 * 1024
 )
+
+// clampRecordBytes 校验并钳制 MaxRecordBytes：负值是配置错误；超过
+// 上限的值钳制到 recordBytesCap；0 = 不限（合法且是默认——编码层
+// 预算默认关闭，与既有行为零差异）。
+func clampRecordBytes(v int) (int, error) {
+	if v < 0 {
+		return 0, &ConfigError{Field: "MaxRecordBytes", Msg: "must be >= 0 (0 = unlimited)"}
+	}
+	if v > recordBytesCap {
+		return recordBytesCap, nil
+	}
+	return v, nil
+}
 
 // FileConfig 持有文件日志输出的 mebsuta 专属配置（格式与级别）。
 // 轮转配置由 filerotate.Config 处理。
@@ -41,6 +59,12 @@ type FileConfig struct {
 	Level    slog.Leveler   // 日志级别过滤。默认 slog.LevelInfo。
 	Format   string         // "json" 或 "console"。默认 "json"。
 	Timezone *time.Location // 日志时间展示时区，nil 用 UTC。
+	// MaxRecordBytes 限制单条记录编码后的大小（字节，含换行）。
+	// 0 = 不限（默认）。JSON 路径超限时 attributes 整体替换为
+	// _truncated 标记、消息 UTF-8 安全截断；console 路径超限行
+	// 文本截断并追加 [truncated] 标记。超过 recordBytesCap 的值
+	// 由 Validate 钳制。
+	MaxRecordBytes int
 }
 
 // Validate 返回应用默认值后的规范化副本。
@@ -54,6 +78,11 @@ func (c FileConfig) Validate() (FileConfig, error) {
 	if c.Format == "" {
 		c.Format = "json"
 	}
+	mb, err := clampRecordBytes(c.MaxRecordBytes)
+	if err != nil {
+		return c, err
+	}
+	c.MaxRecordBytes = mb
 	return c, nil
 }
 
@@ -67,6 +96,9 @@ type StdoutConfig struct {
 	Level    slog.Leveler   // 日志级别过滤。默认 slog.LevelInfo。
 	Format   string         // "json" 或 "console"。默认 "json"。
 	Timezone *time.Location // 日志时间展示时区，nil 用 UTC。
+	// MaxRecordBytes 限制单条记录编码后的大小（字节，含换行）。
+	// 语义与 FileConfig.MaxRecordBytes 一致；0 = 不限（默认）。
+	MaxRecordBytes int
 }
 
 // Validate 检查必填字段并返回应用默认值后的规范化副本。
@@ -80,6 +112,11 @@ func (c StdoutConfig) Validate() (StdoutConfig, error) {
 	if c.Format == "" {
 		c.Format = "json"
 	}
+	mb, err := clampRecordBytes(c.MaxRecordBytes)
+	if err != nil {
+		return c, err
+	}
+	c.MaxRecordBytes = mb
 	return c, nil
 }
 

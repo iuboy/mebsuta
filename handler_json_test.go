@@ -522,3 +522,82 @@ func TestContractJSONHandler_AuditFallbackKeepsAuditFields(t *testing.T) {
 	attrs := parsed["attributes"].(map[string]any)
 	require.Contains(t, attrs["marshal_error"], "NaN", "marshal cause recorded")
 }
+
+// =============================================================================
+// C4:单条记录大小预算(MaxRecordBytes)
+// =============================================================================
+
+// TestJSONHandler_BudgetTrimsOversizedString:单个超预算一半的字符串
+// 值被值级预裁剪,其余属性保留,_truncated 标记置位,整行仍在预算内。
+func TestJSONHandler_BudgetTrimsOversizedString(t *testing.T) {
+	var buf bytes.Buffer
+	h := newContractJSONHandlerBudget(&buf, nil, 512).(*contractJSONHandler)
+
+	r := slog.NewRecord(time.Now(), slog.LevelInfo, "trim me", 0)
+	r.AddAttrs(
+		slog.String("body", strings.Repeat("x", 4096)),
+		slog.String("keep", "small"),
+	)
+	require.NoError(t, h.Handle(context.Background(), r))
+
+	line := buf.Bytes()
+	require.LessOrEqual(t, len(line)-1, 512, "encoded line must fit the budget")
+	result := parseJSONLine(t, line)
+	attrs := result["attributes"].(map[string]any)
+	require.Equal(t, true, attrs["_truncated"], "value-level trim must set the marker")
+	require.Equal(t, "small", attrs["keep"], "other attributes must survive the value-level trim")
+	require.LessOrEqual(t, len(attrs["body"].(string)), 512, "oversized value must be trimmed")
+}
+
+// TestJSONHandler_BudgetFallsBackToMarker:嵌套 map 载荷不可值级测量
+// ——编码后全量兜底:attributes 替换为 _truncated 标记(与
+// database.applyRecordLimit 同一语义)。预算放得下标记+原消息时消息
+// 保全;预算更紧时消息 UTF-8 安全截断,行始终在预算内。
+func TestJSONHandler_BudgetFallsBackToMarker(t *testing.T) {
+	msg := strings.Repeat("m", 64)
+	record := func() slog.Record {
+		r := slog.NewRecord(time.Now(), slog.LevelWarn, msg, 0)
+		r.AddAttrs(slog.Any("payload", map[string]any{"pad": strings.Repeat("y", 2048)}))
+		return r
+	}
+
+	t.Run("marker alone fits, message intact", func(t *testing.T) {
+		var buf bytes.Buffer
+		h := newContractJSONHandlerBudget(&buf, nil, 256).(*contractJSONHandler)
+		require.NoError(t, h.Handle(context.Background(), record()))
+
+		line := buf.Bytes()
+		require.LessOrEqual(t, len(line)-1, 256, "fallback line must fit the budget")
+		result := parseJSONLine(t, line)
+		attrs := result["attributes"].(map[string]any)
+		require.Equal(t, true, attrs["_truncated"], "wholesale fallback must set the marker")
+		require.Equal(t, msg, result["message"], "marker replacement alone must leave the message intact")
+	})
+
+	t.Run("tight budget truncates the message", func(t *testing.T) {
+		var buf bytes.Buffer
+		h := newContractJSONHandlerBudget(&buf, nil, 128).(*contractJSONHandler)
+		require.NoError(t, h.Handle(context.Background(), record()))
+
+		line := buf.Bytes()
+		require.LessOrEqual(t, len(line)-1, 128, "fallback line must fit the budget")
+		result := parseJSONLine(t, line)
+		require.Less(t, len(result["message"].(string)), len(msg), "message must be truncated to fit")
+	})
+}
+
+// TestJSONHandler_NoBudgetUnlimited:MaxRecordBytes=0(默认)时行为与
+// 既有零差异——超长值原样通过、无标记。
+func TestJSONHandler_NoBudgetUnlimited(t *testing.T) {
+	h, buf := newJSONHandler(t)
+
+	big := strings.Repeat("x", 4096)
+	r := slog.NewRecord(time.Now(), slog.LevelInfo, "no budget", 0)
+	r.AddAttrs(slog.String("body", big))
+	require.NoError(t, h.Handle(context.Background(), r))
+
+	result := parseJSONLine(t, buf.Bytes())
+	attrs := result["attributes"].(map[string]any)
+	require.Equal(t, big, attrs["body"], "unlimited budget must not touch values")
+	require.NotContains(t, attrs, "_truncated", "no marker without a budget")
+}

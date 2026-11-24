@@ -34,10 +34,10 @@ type asyncRecord struct {
 // 不要包裹 syslog.Handler 或 database.Handler——它们自带异步机制。
 type AsyncHandler struct {
 	handlerCore
-	inner slog.Handler
-	queue *handlerkit.Queue[asyncRecord] // 有界缓冲：发送/关闭互斥、丢弃计数与上报限频都在 Queue 内
-	wg    sync.WaitGroup
-	ctx   context.Context
+	inner  slog.Handler
+	queue  *handlerkit.Queue[asyncRecord] // 有界缓冲：发送/关闭互斥、丢弃计数与上报限频都在 Queue 内
+	wg     sync.WaitGroup
+	ctx    context.Context
 	cancel context.CancelFunc
 	// processErrors 统计内层 handler 的 Handle 失败次数；errGate
 	// 把它们的上报限制为每秒一次（见 shouldReportProcessError）。

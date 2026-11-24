@@ -12,6 +12,32 @@
 版本号已被占用即视为重复：rev 向后延续至下一个未占用值，已发布版本号永不
 重用或覆盖。
 
+## [0.1.0-36] - 2026-11-24
+
+### Added — C4:stdout/file 编码层大小预算(阶段 7 第四项)
+
+- **`StdoutConfig`/`FileConfig` 新增 `MaxRecordBytes`**：单条记录
+  编码后的大小预算（字节，含换行）。0 = 不限（默认，与既有行为零
+  差异）；负值被 `Validate` 拒绝；超过 8 MiB 上限的值钳制（与
+  `database.MaxRecordBytesCap` 同值）。
+- **JSON 路径**（`contractJSONHandler`）两级预算：值级预裁剪——超过
+  预算一半的字符串值 UTF-8 安全截断到一半（其余属性与常见场景的
+  "一条巨型属性 + 若干小属性"整体保留），并入 `_truncated` 标记；
+  编码后全量兜底——仍超限时 attributes 整体替换为 `_truncated`
+  标记、消息减半截断循环（吸收 `\uXXXX` 转义膨胀），与
+  `database.applyRecordLimit` 同一语义。
+- **Console 路径**：`budgetLineWriter` 按 Write 粒度（= 记录粒度，
+  TextHandler 每记录恰好一次 Write）文本截断超限行，追加
+  `[truncated]` 标记，保持合法 UTF-8。
+
+### 破坏性变更
+
+- 无（预算默认关闭；启用后的输出裁剪是预算的明示意图）。
+- 计划条目「syslog 改为复用，移除事后文本截断」裁决为不执行：
+  syslog 的预算是 RFC5424/3164 协议帧上限（传输约束），且 B9/B17
+  已把其 JSON 感知切割（SD-PARAM `_truncated`、转义尾回退）硬化
+  到协议面——与 C4 的记录内容预算是两个维度，复用会降级协议面。
+
 ## [0.1.0-35] - 2026-11-24
 
 ### Changed — 架构 C2 第四站:async 迁移(阶段 7 第三项收尾)
