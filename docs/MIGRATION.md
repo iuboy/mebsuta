@@ -4,7 +4,7 @@
 旧世系（v0.1.0–v0.8.0 及 monorepo 时代）无兼容关系，迁移说明见 CHANGELOG
 末尾的历史记录。
 
-## 当前破坏性变更迁移（v0.1.0-21…35）
+## 当前破坏性变更迁移（v0.1.0-21…39）
 
 ### v0.1.0-22：错误处理器形态
 - `DefaultErrorHandler` 读写改函数：读 `DefaultErrorHandler()`、写
@@ -54,5 +54,13 @@
   网络 handler 契约收口）。关闭后写入文案 "async handler is closed,
   log dropped" → "queue closed, …"；溢出文案 → "buffer full, <LEVEL>
   record dropped"。
+
+### v0.1.0-39：AUDIT 行文本与 syslog Network 校验
+- database 日志表 `level` 列的 AUDIT 行从 `"ERROR+4"` 改为 `"AUDIT"`
+  （B7 唯一映射的 database 侧补全）；按 `level` 文本消费的下游同步，
+  `severity_number` 列不受影响。
+- syslog `Config.Network` 非法值（非 tcp/tcp4/tcp6/udp/udp4/udp6/unix）
+  以 `*ConfigError` 构造期拒绝——此前拨号期才失败。
+- database 记录消息入库前清洗：非法 UTF-8 → U+FFFD、NUL 剔除。
 
 完整的逐版本明细见 [CHANGELOG](../CHANGELOG.md)。

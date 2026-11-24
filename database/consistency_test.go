@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"sync"
 	"testing"
@@ -240,4 +241,20 @@ func TestConsistency_ScannerReconcilesPending(t *testing.T) {
 	var n int64
 	gdb.Table("logs").Where("relayed_at IS NOT NULL").Count(&n)
 	require.Equal(t, int64(1), n, "scanOnce must mark the row relayed")
+}
+
+// TestJSONAttrs_RestoresIntegers:JSON 解码把一切数字落为 float64;
+// 整数值恢复为 Int64 才能在 OTel 侧保住 int 性(U2)。真小数与超出
+// int64 精度的大数保持 float64。
+func TestJSONAttrs_RestoresIntegers(t *testing.T) {
+	attrs := jsonAttrs(json.RawMessage(`{"count":42,"neg":-7,"ratio":1.5,"big":1e30}`))
+	require.Len(t, attrs, 4)
+	byKey := make(map[attribute.Key]attribute.Value, len(attrs))
+	for _, kv := range attrs {
+		byKey[kv.Key] = kv.Value
+	}
+	require.Equal(t, int64(42), byKey["count"].AsInt64(), "integral value must restore as Int64")
+	require.Equal(t, int64(-7), byKey["neg"].AsInt64())
+	require.InDelta(t, 1.5, byKey["ratio"].AsFloat64(), 0, "true decimals stay float64")
+	require.InDelta(t, 1e30, byKey["big"].AsFloat64(), 0, "values beyond int64 precision stay float64")
 }

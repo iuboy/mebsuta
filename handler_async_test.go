@@ -961,3 +961,12 @@ func TestAsyncHandler_ConcurrentCloseSendRace(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+// TestAsyncHandler_ZeroValueSafeSurface:零值 Handler(未经
+// NewAsyncHandler 构造)的 Close/Handle 是安全面而非 panic(U5)。
+func TestAsyncHandler_ZeroValueSafeSurface(t *testing.T) {
+	h := &AsyncHandler{}
+	require.NoError(t, h.Close())
+	require.Error(t, h.Handle(context.Background(),
+		slog.NewRecord(time.Now(), slog.LevelInfo, "x", 0)))
+}

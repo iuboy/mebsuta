@@ -177,6 +177,12 @@ func (h *Handler) Enabled(_ context.Context, level slog.Level) bool {
 
 // Handle 实现 slog.Handler。
 func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
+	// 零值 Handler（U5）：未经 NewHandler 构造时 location/queue 等
+	// 全部缺席，formatMessage 的 nil 时区就会 panic——统一在入口
+	// 返回未初始化错误，误用不带倒进程。
+	if h.queue == nil {
+		return fmt.Errorf("mebsuta/syslog: handler not initialized (use NewHandler)")
+	}
 	if h.closing.Load() {
 		// 关闭后的写入与 async handler 同契约返回 error 并计数
 		// (0.1.0-26 统一:此前返回 nil,调用方无从感知丢失)。
@@ -227,8 +233,12 @@ func (h *Handler) Close() error {
 		defer close(h.drainDone)
 	}
 
-	// Queue.StartClose(写锁排除在途发送者)取代手写 sendMu+close。
-	h.queue.StartClose()
+	// 零值 Handler（未经 NewHandler 构造）的关闭安全面（U5）：queue
+	// 缺席时无事可做，判空而非 panic。
+	if h.queue != nil {
+		// Queue.StartClose(写锁排除在途发送者)取代手写 sendMu+close。
+		h.queue.StartClose()
+	}
 
 	drained := make(chan struct{})
 	go func() {
@@ -238,22 +248,29 @@ func (h *Handler) Close() error {
 	select {
 	case <-drained:
 	case <-time.After(closeDrainTimeout):
-		remaining := h.queue.Len()
-		h.cancel() // writeWithRetry 的 ctx 门控让剩余消息成为 no-op
-		select {
-		case <-drained:
-		case <-time.After(closeDrainTimeout):
-			// 宽限上界：processQueue 可能卡在用户 ErrorHandler 重入
-			// Close 的调用栈里（wg.Wait 等待自身 goroutine），cancel
-			// 无法中断它——放弃等待；该调用栈返回后 goroutine 自行
-			// 退出，不构成泄漏。此前这里无上界，重入场景会永久挂死
-			// 调用方（0.1.0-24 修复）。
-		}
-		if remaining > 0 {
-			h.queue.NoteDrop(int64(remaining), &mebsuta.HandlerError{Component: "syslog", Operation: "close", Err: fmt.Errorf("close drain timed out after %v: %d buffered records dropped", closeDrainTimeout, remaining)})
+		if h.queue != nil {
+			remaining := h.queue.Len()
+			if h.cancel != nil {
+				// writeWithRetry 的 ctx 门控让剩余消息成为 no-op
+				h.cancel()
+			}
+			select {
+			case <-drained:
+			case <-time.After(closeDrainTimeout):
+				// 宽限上界：processQueue 可能卡在用户 ErrorHandler 重入
+				// Close 的调用栈里（wg.Wait 等待自身 goroutine），cancel
+				// 无法中断它——放弃等待；该调用栈返回后 goroutine 自行
+				// 退出，不构成泄漏。此前这里无上界，重入场景会永久挂死
+				// 调用方（0.1.0-24 修复）。
+			}
+			if remaining > 0 {
+				h.queue.NoteDrop(int64(remaining), &mebsuta.HandlerError{Component: "syslog", Operation: "close", Err: fmt.Errorf("close drain timed out after %v: %d buffered records dropped", closeDrainTimeout, remaining)})
+			}
 		}
 	}
-	h.cancel()
+	if h.cancel != nil {
+		h.cancel()
+	}
 
 	h.connMu.Lock()
 	if h.conn != nil {
@@ -538,6 +555,11 @@ func (h *Handler) processQueue() {
 }
 
 func (h *Handler) safeSend(data []byte, level slog.Level) error {
+	// 零值 Handler（未经 NewHandler 构造）的发送安全面：返回错误而非
+	// panic——日志是基础设施，误用不该带倒进程（U5）。
+	if h.queue == nil {
+		return fmt.Errorf("syslog: handler not initialized (use NewHandler)")
+	}
 	// 发送语义(关闭拒绝/丢弃计数限频上报/Error+ 有界阻塞/锁外上报)
 	// 全部由 Queue 内化(0.1.0-32,C2:四套队列骨架收敛的第一站)。
 	return h.queue.Send(data, level >= slog.LevelError, level.String())

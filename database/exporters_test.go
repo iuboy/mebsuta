@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/iuboy/mebsuta"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
@@ -206,4 +208,60 @@ func TestAttrsJSON_TypedValues(t *testing.T) {
 	require.Equal(t, "x", got["s"], "string passthrough")
 	require.Equal(t, "NaN", got["bad"], "non-finite float stored as string")
 	require.Equal(t, "+Inf", got["inf"], "non-finite float stored as string")
+}
+
+// TestSpanExporter_ReportsExportError:导出失败经错误槽位上报(U9)——
+// 槽位此前只写不读,SetErrorHandler 是没有信号的接线柱。
+func TestSpanExporter_ReportsExportError(t *testing.T) {
+	gdb := newExporterDB(t)
+	e, err := NewSpanExporter(gdb, "nonexistent_spans")
+	require.NoError(t, err)
+
+	var reported atomic.Int64
+	var gotOp atomic.Pointer[string]
+	e.SetErrorHandler(func(he *mebsuta.HandlerError) {
+		reported.Add(1)
+		op := he.Operation
+		gotOp.Store(&op)
+	})
+
+	stubs := tracetest.SpanStubs{{Name: "boom", StartTime: time.Now(), EndTime: time.Now()}}
+	spans := make([]sdktrace.ReadOnlySpan, len(stubs))
+	for i := range stubs {
+		spans[i] = stubs[i].Snapshot()
+	}
+	require.Error(t, e.ExportSpans(context.Background(), spans), "missing table must fail")
+	require.Eventually(t, func() bool { return reported.Load() == 1 },
+		time.Second, 10*time.Millisecond, "export error must reach the error slot")
+	require.Equal(t, "span-export", *gotOp.Load())
+}
+
+// TestMetricExporter_ReportsExportError:同上,metric 侧。
+func TestMetricExporter_ReportsExportError(t *testing.T) {
+	gdb := newExporterDB(t)
+	e, err := NewMetricExporter(gdb, "nonexistent_metrics")
+	require.NoError(t, err)
+
+	var reported atomic.Int64
+	var gotOp atomic.Pointer[string]
+	e.SetErrorHandler(func(he *mebsuta.HandlerError) {
+		reported.Add(1)
+		op := he.Operation
+		gotOp.Store(&op)
+	})
+
+	rm := &sdkmetricdata.ResourceMetrics{
+		ScopeMetrics: []sdkmetricdata.ScopeMetrics{{
+			Metrics: []sdkmetricdata.Metrics{{
+				Name: "counter",
+				Data: sdkmetricdata.Sum[float64]{
+					DataPoints: []sdkmetricdata.DataPoint[float64]{{Value: 1}},
+				},
+			}},
+		}},
+	}
+	require.Error(t, e.Export(context.Background(), rm), "missing table must fail")
+	require.Eventually(t, func() bool { return reported.Load() == 1 },
+		time.Second, 10*time.Millisecond, "export error must reach the error slot")
+	require.Equal(t, "metric-export", *gotOp.Load())
 }

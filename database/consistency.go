@@ -148,7 +148,15 @@ func jsonAttrs(fields json.RawMessage) []attribute.KeyValue {
 		case bool:
 			out = append(out, attribute.Bool(k, t))
 		case float64:
-			out = append(out, attribute.Float64(k, t))
+			// U2：JSON 解码把一切数字落为 float64；整数值恢复为
+			// Int64，OTel 侧才保得住 int 性（否则计数器类属性在
+			// relay 出去后全变成浮点）。round-trip 相等才恢复——
+			// 真小数与超出 int64 精度的大数保持 float64。
+			if i := int64(t); float64(i) == t {
+				out = append(out, attribute.Int64(k, i))
+			} else {
+				out = append(out, attribute.Float64(k, t))
+			}
 		default:
 			out = append(out, attribute.String(k, fmt.Sprintf("%v", t)))
 		}
@@ -191,7 +199,6 @@ func (h *Handler) markRelayed(ctx context.Context, ids []string) {
 	ctx, cancel := context.WithTimeout(ctx, relayOpTimeout)
 	defer cancel()
 	if err := h.db.WithContext(ctx).Table(h.table).Where("id IN ?", ids).Update("relayed_at", time.Now()).Error; err != nil {
-		h.errCount.Add(1)
 		h.errorHandler.Report(&mebsuta.HandlerError{
 			Component: "database", Operation: "relay-mark",
 			Err: fmt.Errorf("mark %d rows relayed (they stay pending for reconciliation): %s", len(ids), sanitizeDBError(err)),
@@ -265,7 +272,6 @@ func (h *Handler) scanOnce(ctx context.Context, batch int) {
 			q = q.Where("id > ?", lastID)
 		}
 		if err := q.Order("id ASC").Limit(chunk).Find(&page).Error; err != nil {
-			h.errCount.Add(1)
 			h.errorHandler.Report(&mebsuta.HandlerError{
 				Component: "database", Operation: "relay-scan",
 				Err: fmt.Errorf("query pending relay rows: %s", sanitizeDBError(err)),

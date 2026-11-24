@@ -179,6 +179,11 @@ func snapshotAsyncAttr(attr slog.Attr) slog.Attr {
 // 上报都在 handlerkit.Queue 内部完成。
 
 func (h *AsyncHandler) sendRecordInner(ar asyncRecord) error {
+	// 零值 Handler（未经 NewAsyncHandler 构造）的发送安全面：返回错误
+	// 而非 panic——日志是基础设施，误用不该带倒进程（U5）。
+	if h.queue == nil {
+		return fmt.Errorf("async handler not initialized (use NewAsyncHandler)")
+	}
 	// 发送/关闭互斥（发送持读锁、StartClose 持写锁）、Error/Audit 级
 	// 有界阻塞发送、丢弃计数与锁外限频上报都在 Queue 内（0.1.0-35，
 	// C2）——锁外上报纪律与 filerotate.Writer（M4）相同：重入 Close
@@ -213,10 +218,15 @@ func (h *AsyncHandler) WithGroup(name string) slog.Handler {
 // 并发落败的 Close（第二次 Close）仍会等待 wg：契约是 Close 只在它
 // 之前接受的每条记录都被刷写后才返回。StartClose 幂等、wg.Wait 可
 // 重入、cancel 容忍重复调用，两条路径收敛于同一收尾。
+// 零值 Handler（未经 NewAsyncHandler 构造）无事可做，判空而非 panic（U5）。
 func (h *AsyncHandler) Close() error {
-	h.queue.StartClose()
+	if h.queue != nil {
+		h.queue.StartClose()
+	}
 	h.wg.Wait()
-	h.cancel()
+	if h.cancel != nil {
+		h.cancel()
+	}
 	return nil
 }
 

@@ -316,8 +316,8 @@ func TestHandler_AuditLevelPersisted(t *testing.T) {
 	require.Len(t, entries, 1, "exactly one audit record should be persisted")
 	require.Equal(t, "audit persisted", entries[0].Message)
 
-	require.Equal(t, mebsuta.LevelAudit.String(), entries[0].Level,
-		"level should be stored as audit level string")
+	require.Equal(t, mebsuta.LevelName(mebsuta.LevelAudit), entries[0].Level,
+		"level should be stored as the canonical AUDIT text (0.1.0-39 起——此前 slog 的 String() 渲染 \"ERROR+4\")")
 
 	sqlDB, _ := gdb2.DB()
 	_ = sqlDB.Close()
@@ -577,9 +577,10 @@ func TestHandler_FlushRetries(t *testing.T) {
 		"flush should retry exactly %d times", finalFlushRetries)
 }
 
-// TestHandler_ErrCountTracksDrops 验证记录被丢弃时
-// errCount 递增。
-func TestHandler_ErrCountTracksDrops(t *testing.T) {
+// TestHandler_DroppedTracksDrops 验证记录被丢弃时
+// Dropped() 递增（errCount 事件计数器已随 U9 删面——报告与 Dropped
+// 覆盖了其全部可见性职责）。
+func TestHandler_DroppedTracksDrops(t *testing.T) {
 	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, gdb.Table("logs").AutoMigrate(&dbLogEntry{}))
@@ -603,11 +604,11 @@ func TestHandler_ErrCountTracksDrops(t *testing.T) {
 
 	// 丢弃一条（返回 error——丢失可见）。
 	require.Error(t, h.Handle(context.Background(), r))
-	require.Equal(t, int64(1), h.errCount.Load(), "errCount should be 1 after one drop")
+	require.Equal(t, int64(1), h.Dropped(), "Dropped should be 1 after one drop")
 
 	// 再丢弃一条。
 	require.Error(t, h.Handle(context.Background(), r))
-	require.Equal(t, int64(2), h.errCount.Load(), "errCount should be 2 after two drops")
+	require.Equal(t, int64(2), h.Dropped(), "Dropped should be 2 after two drops")
 
 	// 清理
 	h.closed.Store(true)
@@ -783,7 +784,7 @@ func TestHandler_FlushRetryCancelledCountsDrop(t *testing.T) {
 
 // TestHandler_RecordLimitTruncatesOversizedRecord 验证超限
 // 路径：fields 被替换为 mebsuta_truncated 标记、消息截断
-// 到放得下，丢失被计数（dropped + errCount）。
+// 到放得下，丢失被计数（Dropped）。
 func TestHandler_RecordLimitTruncatesOversizedRecord(t *testing.T) {
 	h, _ := newSQLiteHandler(t)
 	h.cfg.MaxRecordBytes = 512
@@ -796,7 +797,6 @@ func TestHandler_RecordLimitTruncatesOversizedRecord(t *testing.T) {
 	require.Equal(t, `{"mebsuta_truncated":true}`, string(entry.Fields), "oversized fields must be replaced by the marker")
 	require.LessOrEqual(t, len(entry.Message)+len(entry.Fields), 512, "truncated record must fit the limit")
 	require.Equal(t, int64(1), h.queue.Dropped(), "over-limit record must count as dropped")
-	require.Equal(t, int64(1), h.errCount.Load())
 }
 
 // TestHandler_RecordLimitKeepsSmallRecord 验证限内记录逐字节
@@ -813,7 +813,6 @@ func TestHandler_RecordLimitKeepsSmallRecord(t *testing.T) {
 	require.Equal(t, "small", entry.Message)
 	require.Contains(t, string(entry.Fields), `"k":"v"`)
 	require.Equal(t, int64(0), h.queue.Dropped())
-	require.Equal(t, int64(0), h.errCount.Load())
 }
 
 // TestHandler_RecordLimitTruncatesMessageOnly 验证仅消息超限
@@ -1216,4 +1215,33 @@ func TestFlush_RetriesExhaustedCountsDropped(t *testing.T) {
 	require.NoError(t, h.Handle(context.Background(), r))
 	cleanup()
 	require.NotZero(t, h.queue.Dropped(), "retry-exhausted batch must count as dropped")
+}
+
+// TestHandler_SanitizesMessage:消息清洗为列可安全存储的 UTF-8(U3)
+// ——非法字节序列替换为 U+FFFD、剔除 NUL;PostgreSQL 的 TEXT 列拒绝
+// NUL,一条脏消息曾足以让整个 INSERT 批次被拒。合法输入零代价直通。
+func TestHandler_SanitizesMessage(t *testing.T) {
+	h, _ := newSQLiteHandler(t)
+
+	r := slog.NewRecord(time.Now(), slog.LevelInfo, "bad\xff\x00tail", 0)
+	entry := h.recordToDBEntry(context.Background(), r)
+
+	require.True(t, utf8.ValidString(entry.Message), "message must stay valid UTF-8")
+	require.NotContains(t, entry.Message, "\x00", "NUL must be stripped")
+	require.Contains(t, entry.Message, "\uFFFD", "invalid bytes must be replaced")
+	require.Contains(t, entry.Message, "tail", "the clean tail must survive")
+
+	clean := slog.NewRecord(time.Now(), slog.LevelInfo, "clean message", 0)
+	entry = h.recordToDBEntry(context.Background(), clean)
+	require.Equal(t, "clean message", entry.Message, "valid input must pass through untouched")
+}
+
+// TestHandler_ZeroValueSafeSurface:零值 Handler(未经 NewHandler
+// 构造)的 Close/Handle 是安全面而非 panic(U5)——Close 返回 nil,
+// Handle 返回未初始化错误。日志是基础设施,误用不该带倒进程。
+func TestHandler_ZeroValueSafeSurface(t *testing.T) {
+	h := &Handler{}
+	require.NoError(t, h.Close())
+	require.Error(t, h.Handle(context.Background(),
+		slog.NewRecord(time.Now(), slog.LevelInfo, "x", 0)))
 }

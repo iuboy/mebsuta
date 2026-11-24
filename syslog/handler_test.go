@@ -1243,3 +1243,13 @@ func TestSafeMessageForLog_UnicodeLineBreaks(t *testing.T) {
 	require.Equal(t, "line1 <134>1 forged line more tail", out,
 		"every感知行终止与 DEL 落成单空格,消息成为单行")
 }
+
+// TestHandler_ZeroValueSafeSurface:零值 Handler(未经 NewHandler
+// 构造)的 Close/Handle 是安全面而非 panic(U5)——Close 返回 nil,
+// Handle 返回未初始化错误。
+func TestHandler_ZeroValueSafeSurface(t *testing.T) {
+	h := &Handler{}
+	require.NoError(t, h.Close())
+	require.Error(t, h.Handle(context.Background(),
+		slog.NewRecord(time.Now(), slog.LevelInfo, "x", 0)))
+}

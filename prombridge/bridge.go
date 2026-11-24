@@ -147,12 +147,18 @@ func (b *Bridge) pollOnce(ctx context.Context) {
 		b.report(fmt.Errorf("prombridge: gather: %w", err))
 		return
 	}
+	// U8：本轮出现过的 counter 序列指纹与 family 名。Gather 失败时
+	// 不修剪——部分数据不可信，不能当作"消失"的证据。
+	seenSeries := make(map[string]struct{})
+	seenFamilies := make(map[string]struct{})
 	for _, mf := range families {
+		seenFamilies[mf.GetName()] = struct{}{}
 		switch mf.GetType() {
 		case dto.MetricType_COUNTER:
 			for _, m := range mf.GetMetric() {
 				v := m.GetCounter().GetValue()
 				fp := fingerprint(mf.GetName(), m)
+				seenSeries[fp] = struct{}{}
 				b.mu.Lock()
 				delta := v - b.last[fp]
 				if v < b.last[fp] {
@@ -206,6 +212,23 @@ func (b *Bridge) pollOnce(ctx context.Context) {
 			b.mu.Unlock()
 		}
 	}
+	// U8：消失的序列/家族从 last/skipped 清除——标签基数churn（按
+	// pod IP 打标签的服务滚动一轮）不再让两张表无界增长、陈旧指纹
+	// 不再参与重置判定。counters/gauges 仪器表不修剪：OTel instrument
+	// 与名字绑定，family 短暂消失后回归时复用同一 instrument 是正确
+	// 行为，删除只浪费重建成本。
+	b.mu.Lock()
+	for fp := range b.last {
+		if _, ok := seenSeries[fp]; !ok {
+			delete(b.last, fp)
+		}
+	}
+	for name := range b.skipped {
+		if _, ok := seenFamilies[name]; !ok {
+			delete(b.skipped, name)
+		}
+	}
+	b.mu.Unlock()
 }
 
 // meter 把 bridge 的仪器归入同一个 instrumentation 名称之下。

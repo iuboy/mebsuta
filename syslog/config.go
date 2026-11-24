@@ -32,6 +32,14 @@ const DefaultFacility = 1
 // writeWithRetry 与 Close 排空的最坏阻塞时间。
 const MaxRetryDelay = 30 * time.Second
 
+// validNetworks 是 Config.Network 的合法值集（net.Dial 的 tcp/udp
+// 族与 unix 域套接字；文档只列 tcp/udp/unix，裸族变体一并放行）。
+var validNetworks = map[string]bool{
+	"tcp": true, "tcp4": true, "tcp6": true,
+	"udp": true, "udp4": true, "udp6": true,
+	"unix": true,
+}
+
 // Config 保存 syslog 输出的配置。
 type Config struct {
 	Network  string       // "tcp"、"udp"、"unix"。默认 "tcp"。
@@ -63,6 +71,11 @@ type Config struct {
 func (c Config) Validate() (Config, error) {
 	if c.Network == "" {
 		c.Network = "tcp"
+	}
+	// U5：Network 提前校验——此前任意字符串放行到拨号期才失败，
+	// 错误远离配置现场；合法值即 net.Dial 的 tcp/udp 族与 unix。
+	if !validNetworks[c.Network] {
+		return Config{}, &mebsuta.ConfigError{Field: "Network", Msg: fmt.Sprintf("unsupported network %q (must be tcp/tcp4/tcp6/udp/udp4/udp6/unix)", c.Network)}
 	}
 	if c.Address == "" {
 		return Config{}, &mebsuta.ConfigError{Field: "Address", Msg: "syslog address is required"}

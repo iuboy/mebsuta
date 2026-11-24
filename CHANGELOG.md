@@ -12,6 +12,62 @@
 版本号已被占用即视为重复：rev 向后延续至下一个未占用值，已发布版本号永不
 重用或覆盖。
 
+## [0.1.0-39] - 2026-11-24
+
+### Fixed — 审查 U 条目收尾(U2/U3/U5/U8/U9)
+
+- **U2**：relay 的 `jsonAttrs` 把整数值恢复为 Int64（JSON 解码把一切
+  数字落为 float64，OTel 侧曾全部变成浮点；round-trip 相等才恢复，
+  真小数与超精度大数保持 float64）。
+- **U3**：database 的记录消息清洗为列可安全存储的 UTF-8（新增
+  `textutil.SanitizeText`：非法字节序列 → U+FFFD、剔除 NUL）——
+  PostgreSQL 的 TEXT 列拒绝 NUL，一条脏消息曾足以让整个 INSERT
+  批次被拒。属性值经 encoding/json 天然安全，不受影响。
+- **U5**：syslog `Config.Network` 构造期校验（tcp/tcp4/tcp6/udp/
+  udp4/udp6/unix，非法值此前放行到拨号期才失败）；三个队列宿主
+  （syslog/database/async）的零值 Handler 获得安全面——`Close`
+  返回 nil、`Handle` 返回未初始化错误，不再 panic。
+- **U8**：prombridge 的 `last`/`skipped` 表修剪本轮消失的 counter
+  序列与 family（标签基数churn 不再无界增长；Gather 失败的那一轮
+  不修剪）。`counters`/`gauges` 仪器表有意不修剪——instrument 与
+  名字绑定，家族回归时复用是正确行为。
+- **U9**：`SpanExporter`/`MetricExporter` 的错误槽位接线——导出失败
+  现在同时经 mebsuta 错误链上报（Operation "span-export" /
+  "metric-export"），此前 `SetErrorHandler` 是没有信号的接线柱；
+  database 的 `errCount` 事件计数器删面（生产只写不读——报告与
+  `Dropped()` 覆盖其全部可见性职责，未导出字段，无 API 破坏）。
+
+### 破坏性变更
+
+- **AUDIT 行的 `level` 文本**从 slog 的 `"ERROR+4"` 改为规范文本
+  `"AUDIT"`（B7 唯一映射的 database 侧补全，与 severity_number=21
+  及其余四个 handler 对齐）。按 SPEC schema 消费 `level` 列的下游
+  需同步；`severity_number` 列不受影响。
+- syslog 拒绝非法 `Network` 值（`*ConfigError`，构造期即失败——
+  此前拨号期才失败）。
+- database 记录消息入库前清洗（非法 UTF-8/NUL → U+FFFD/剔除）。
+
+## [0.1.0-38] - 2026-11-24
+
+### Fixed — 基准修复与刷新(C2/C4 后的门禁补课)
+
+- **`BenchmarkAsyncHandler_LargeBuffer` 修复**：BufferSize=65536 自
+  0.1.0-25 起被 `*ConfigError` 拒绝，`WithAsync` 兼容包装静默回退——
+  基准此前量到的是裸 inner handler。改用 `MaxAsyncBufferSize` 并经
+  `NewAsyncHandler` 构造让配置错误可见。
+- BENCHMARKS.md 全表刷新：async 4→8 allocs（Queue 发送路径代价），
+  LargeBuffer/HandlerChain 新行，SafeMulti/Stdout 现值；附二进制
+  直跑法（`go test` 把 stderr 的丢弃报告中继进 stdout 扰动读数）。
+
+## [0.1.0-37] - 2026-11-24
+
+### Docs — 阶段 8 残留对齐
+
+- GLOBALS.md：根包「metric 门面不自建缓存」的过期描述改为
+  0.1.0-29 的实例级缓存形态（缓存随实例作废，代次轮换安全）。
+- MIGRATION.md：标题范围 21…31 → 21…35，补 database/async 关闭后
+  写入与丢弃返回 error 的迁移条目。
+
 ## [0.1.0-36] - 2026-11-24
 
 ### Added — C4:stdout/file 编码层大小预算(阶段 7 第四项)

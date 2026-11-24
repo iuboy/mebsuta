@@ -8,6 +8,7 @@ import (
 	"github.com/iuboy/mebsuta/mebsutatest"
 	"github.com/iuboy/mebsuta/telemetry"
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -122,3 +123,70 @@ func TestBridge_UntypedAndCounterReset(t *testing.T) {
 	// 第二轮会报 -4,总和为 1——6 证明重置后从头累计。
 	require.Equal(t, 6.0, counterVal, "counter reset restarts from the new value, not negative delta")
 }
+
+// TestBridge_PrunesVanishedSeries:消失的 counter 序列与 histogram
+// family 从 last/skipped 清除(U8)——标签基数churn(按 pod IP 打标签
+// 的服务滚动一轮)不再让两张表无界增长。Gather 失败不修剪。
+func TestBridge_PrunesVanishedSeries(t *testing.T) {
+	r := mebsutatest.NewOTLPReceiver()
+	defer r.Close()
+	no := false
+	tel, err := telemetry.Start(context.Background(), telemetry.Config{
+		ServiceName: "prombridge-prune",
+		Endpoint:    r.URL(),
+		Signals:     telemetry.Metrics,
+		SetGlobal:   &no,
+	})
+	require.NoError(t, err)
+	defer tel.Shutdown(context.Background())
+
+	reg := prometheus.NewRegistry()
+	ca := prometheus.NewCounter(prometheus.CounterOpts{Name: "prune_a_total"})
+	cb := prometheus.NewCounter(prometheus.CounterOpts{Name: "prune_b_total"})
+	lat := prometheus.NewHistogram(prometheus.HistogramOpts{Name: "prune_latency"})
+	reg.MustRegister(ca, cb, lat)
+
+	b, err := Start(context.Background(), tel.MeterProvider(), reg, WithInterval(time.Hour))
+	require.NoError(t, err)
+	defer b.Close()
+
+	ca.Add(1)
+	cb.Add(2)
+	lat.Observe(0.5)
+	b.pollOnce(context.Background())
+
+	b.mu.Lock()
+	require.Len(t, b.last, 2, "both series tracked after the first poll")
+	b.mu.Unlock()
+	require.Equal(t, map[string]int{"prune_latency": 1}, b.Skipped())
+
+	// prune_b_total 与 histogram family 从注册表消失。
+	require.True(t, reg.Unregister(cb))
+	require.True(t, reg.Unregister(lat))
+	b.pollOnce(context.Background())
+
+	b.mu.Lock()
+	require.Len(t, b.last, 1, "vanished series must be pruned")
+	_, ok := b.last["prune_a_total"]
+	require.True(t, ok, "the surviving series must stay")
+	b.mu.Unlock()
+	require.Empty(t, b.Skipped(), "vanished histogram family must be pruned")
+
+	// Gather 失败的那一轮不得修剪。
+	failing := errorGatherer{err: context.Canceled}
+	b2, err := Start(context.Background(), tel.MeterProvider(), failing, WithInterval(time.Hour))
+	require.NoError(t, err)
+	defer b2.Close()
+	b2.mu.Lock()
+	b2.last["stale_fp"] = 1
+	b2.mu.Unlock()
+	b2.pollOnce(context.Background())
+	b2.mu.Lock()
+	require.Len(t, b2.last, 1, "failed gather must not prune")
+	b2.mu.Unlock()
+}
+
+// errorGatherer 是恒失败的 Gatherer(验证失败轮不修剪)。
+type errorGatherer struct{ err error }
+
+func (g errorGatherer) Gather() ([]*dto.MetricFamily, error) { return nil, g.err }

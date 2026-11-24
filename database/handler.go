@@ -71,10 +71,6 @@ type Handler struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 	closed atomic.Bool
-	// errCount 统计丢弃与操作失败事件（丢记录、flush 重试失败、
-	// relay 标记/扫描失败）——与 Queue.Dropped 的“丢失条数”口径
-	// 互补：一次批次失败是一个事件、N 条丢失。
-	errCount atomic.Int64
 	// 事务双写：relay 目标（一致性关闭时为 nil）与扫描器停止
 	// 信号。scanStop 在 Close 中于 wg.Wait 之前关闭，扫描器
 	// goroutine 无需等待 cancel() 即可退出（cancel() 只在 wg.Wait
@@ -174,11 +170,12 @@ func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
 // 关闭后的写入由队列拒绝：计入 Dropped() 并返回 error（0.1.0-26 的
 // 统一契约——本 handler 此前返回 nil，损失不可见）。
 func (h *Handler) sendEntry(entry dbLogEntry, level slog.Level) error {
-	err := h.queue.Send(entry, level >= slog.LevelError, level.String())
-	if err != nil {
-		h.errCount.Add(1)
+	// 零值 Handler（未经 NewHandler/initQueue 构造）的发送安全面：
+	// 返回错误而非 panic——日志是基础设施，误用不该带倒进程（U5）。
+	if h.queue == nil {
+		return fmt.Errorf("database: handler not initialized (use NewHandler)")
 	}
-	return err
+	return h.queue.Send(entry, level >= slog.LevelError, level.String())
 }
 
 // WithAttrs 实现 slog.Handler。
@@ -207,7 +204,11 @@ func (h *Handler) Close() error {
 		h.wg.Wait()
 		return nil
 	}
-	h.queue.StartClose() // 写锁保证没有并发发送
+	// 零值 Handler（未经 NewHandler 构造）的关闭安全面（U5）：queue/
+	// cancel/db 全部缺席时无事可做，各点独立判空而非 panic。
+	if h.queue != nil {
+		h.queue.StartClose() // 写锁保证没有并发发送
+	}
 	// 在 wg.Wait 之前通知 relay 扫描器：它若等待
 	// cancel()（只在 wg.Wait 之后触发）会让 Close 死锁。
 	// 扫描器的停止路径会做一次有界的最终扫描。
@@ -215,7 +216,9 @@ func (h *Handler) Close() error {
 		close(h.scanStop)
 	}
 	h.wg.Wait()
-	h.cancel()
+	if h.cancel != nil {
+		h.cancel()
+	}
 
 	h.flushMu.Lock()
 	flushErr := h.flushErr
@@ -225,13 +228,15 @@ func (h *Handler) Close() error {
 	if flushErr != nil {
 		errs = append(errs, flushErr)
 	}
-	sqlDB, err := h.db.DB()
-	if err != nil {
-		errs = append(errs, fmt.Errorf("database: get database connection for close: %w", err))
-		return errors.Join(errs...)
-	}
-	if err := sqlDB.Close(); err != nil {
-		errs = append(errs, err)
+	if h.db != nil {
+		sqlDB, err := h.db.DB()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("database: get database connection for close: %w", err))
+			return errors.Join(errs...)
+		}
+		if err := sqlDB.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -311,7 +316,6 @@ func (h *Handler) flush(batch []dbLogEntry, retryDelay time.Duration) error {
 			h.relayBatch(h.ctx, batch)
 			return nil
 		}
-		h.errCount.Add(1)
 		h.errorHandler.Report(&mebsuta.HandlerError{Component: "database", Operation: "batch", Err: batchAttemptError(i+1, dbErr)})
 		if i < finalFlushRetries-1 {
 			// 关停期间尊重 context 取消，避免用无条件休眠
@@ -367,10 +371,15 @@ func (h *Handler) recordToDBEntry(ctx context.Context, r slog.Record) dbLogEntry
 		ID:             newRecordID(),
 		Time:           r.Time,
 		ObservedTime:   time.Now().UTC(),
-		Level:          r.Level.String(),
+		Level:          mebsuta.LevelName(r.Level),
 		SeverityNumber: mebsuta.SeverityNumber(r.Level),
-		Message:        r.Message,
-		ServiceName:    h.cfg.ServiceName,
+		// U3：消息清洗为列可安全存储的 UTF-8——非法字节序列与 NUL
+		// 会让 PostgreSQL 拒掉整个 INSERT 批次（属性值经
+		// encoding/json 已天然安全）。AUDIT 级文本随 B7 的唯一映射
+		// 统一（此前 slog 的 String() 渲染 "ERROR+4"，与
+		// severity_number=21 及其余四个 handler 的 "AUDIT" 不一致）。
+		Message:     textutil.SanitizeText(r.Message),
+		ServiceName: h.cfg.ServiceName,
 	}
 	// 日志-链路关联：与 OTLP 路径原生获取的提取一致。
 	// span 之外两半都保持为空。
@@ -485,7 +494,6 @@ func (h *Handler) applyRecordLimit(entry *dbLogEntry) {
 	}
 	entry.Fields = truncatedFieldsJSON
 	entry.Message = textutil.TruncateUTF8(entry.Message, maxBytes-len(entry.Fields))
-	h.errCount.Add(1)
 	h.queue.NoteDrop(1, &mebsuta.HandlerError{
 		Component: "database", Operation: "write",
 		Err: fmt.Errorf("record exceeds MaxRecordBytes (%d bytes): fields replaced with truncation marker, message truncated", maxBytes),

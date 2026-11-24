@@ -131,7 +131,12 @@ func (e *SpanExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnl
 		return tx.Table(e.table).CreateInBatches(rows, exporterChunkRows).Error
 	})
 	if err != nil {
-		return fmt.Errorf("database: span export to %s: %s", e.table, sanitizeDBError(err))
+		// U9：错误槽位此前只写不读——导出失败如今同时经 mebsuta
+		// 错误链上报（限频由 SDK 侧的批处理节奏天然约束），返回值
+		// 仍交 OTel SDK 处置。
+		err = fmt.Errorf("database: span export to %s: %s", e.table, sanitizeDBError(err))
+		e.errorHandler.Report(&mebsuta.HandlerError{Component: "database", Operation: "span-export", Err: err})
+		return err
 	}
 	return nil
 }
@@ -271,7 +276,10 @@ func (e *MetricExporter) Export(ctx context.Context, rm *sdkmetricdata.ResourceM
 		return tx.Table(e.table).CreateInBatches(rows, exporterChunkRows).Error
 	})
 	if err != nil {
-		return fmt.Errorf("database: metric export to %s: %s", e.table, sanitizeDBError(err))
+		// U9：错误槽位接线——同 SpanExporter.ExportSpans。
+		err = fmt.Errorf("database: metric export to %s: %s", e.table, sanitizeDBError(err))
+		e.errorHandler.Report(&mebsuta.HandlerError{Component: "database", Operation: "metric-export", Err: err})
+		return err
 	}
 	return nil
 }
