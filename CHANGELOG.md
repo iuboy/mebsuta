@@ -12,6 +12,28 @@
 版本号已被占用即视为重复：rev 向后延续至下一个未占用值，已发布版本号永不
 重用或覆盖。
 
+## [0.1.0-32] - 2026-11-24
+
+### Changed — 架构 C2 第一站:队列原语落地,syslog 迁移(阶段 7 第三项)
+
+- **`handlerkit.Queue[T]`**（0.1.0-32，C2）：四套网络 handler 共享的
+  有界队列骨架——有界 channel、发送/关闭的读写锁互斥、丢弃计数、
+  丢弃上报限频、锁外上报纪律、Error 级有界阻塞发送、ctx 取消联动、
+  worker 归属与 `NoteDrop`（队列外丢弃的同口径计数+限频上报，上报
+  异步投递——worker 内同步上报会让重入 Close 的回调自死锁）。配套
+  9 个单元测试（race 下验证）。
+- **syslog 迁移**：`buffer`/`sendMu`/`dropped`/`dropGate` 四字段与
+  `safeSend`/`sendLocked` 的手写骨架删除，发送语义（关闭拒绝、丢弃
+  计数限频上报、Error+ 有界阻塞）由 Queue 内化；`SetErrorHandler`
+  与 Queue 共享错误槽位（丢弃上报对用户回调可见）。差异化的重试/
+  重连/Flush 留在 handler。
+- 后续迁移：mbta → database → async（逐个独立成版，每步全量 race
+  与基准）。
+
+### 破坏性变更
+
+- 无（syslog 内部实现迁移，对外契约不变）。
+
 ## [0.1.0-31] - 2026-11-24
 
 ### Changed — 文档对齐(阶段 8;H3–H11)

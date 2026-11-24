@@ -301,11 +301,13 @@ func newTestHandler(t *testing.T) *Handler {
 		RetryDelay: 100 * time.Millisecond,
 	}
 	cfg, _ = cfg.Validate()
+	eh := handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler())
 	return &Handler{
 		cfg:          cfg,
 		hostname:     "testhost",
 		location:     time.UTC,
-		errorHandler: handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler()),
+		queue:        handlerkit.NewQueue[[]byte](1000, time.Second, context.Background(), eh),
+		errorHandler: eh,
 	}
 }
 

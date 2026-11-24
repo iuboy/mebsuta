@@ -80,8 +80,7 @@ type Handler struct {
 	dialer           net.Dialer
 	tlsCfg           *tls.Config
 	hostname         string
-	buffer           chan []byte
-	sendMu           sync.RWMutex // 缓冲发送期间 RLock；Close 的 close(buffer) 期间 Lock
+	queue            *handlerkit.Queue[[]byte]
 	// drainDone 由赢得 closing CAS 的那个 Close 在其排空与
 	// 连接清理完成后关闭；落败的 Close 在其上等待，因此
 	// 第二个 Close 也只在 handler 完全落定后返回。
@@ -93,8 +92,6 @@ type Handler struct {
 	cancel         context.CancelFunc
 	closing        atomic.Bool
 	attrDropWarned atomic.Bool // RFC3164 属性丢弃的一次性告警
-	dropped        atomic.Int64
-	dropGate       handlerkit.RateGate // 丢弃上报限流：每秒至多一次
 	location       *time.Location
 	errorHandler   *handlerkit.ErrorSlot
 }
@@ -125,20 +122,23 @@ func NewHandler(cfg Config) (*Handler, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
+	// errorHandler 先建:queue 与 handler 共享同一错误槽位——
+	// SetErrorHandler 对丢弃上报(queue.NoteDrop)同样生效。
+	errorHandler := handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler())
 	h := &Handler{
 		level:            handlerkit.NewLevelGate(cfg.Level),
 		cfg:              cfg,
 		reconnectEnabled: cfg.Reconnect != nil && *cfg.Reconnect,
 		dialer:           net.Dialer{Timeout: dialerTimeout},
 		hostname:         hostname,
-		buffer:           make(chan []byte, bufferSize),
+		queue:            handlerkit.NewQueue[[]byte](bufferSize, cfg.ErrorTimeout, ctx, errorHandler),
 		flushCh:          make(chan chan struct{}),
 		drainDone:        make(chan struct{}),
 		ctx:              ctx,
 		cancel:           cancel,
 		location:         loc,
+		errorHandler:     errorHandler,
 	}
-	h.errorHandler = handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler())
 
 	if cfg.TLS != nil {
 		// F5:套件白名单删除(Go 默认集是安全面且随版本演进,硬编码
@@ -163,6 +163,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 		return nil, fmt.Errorf("mebsuta/syslog: initial connection failed: %w", err)
 	}
 
+	h.queue.AddWorker(1)
 	h.wg.Add(1)
 	go h.processQueue()
 
@@ -179,7 +180,7 @@ func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
 	if h.closing.Load() {
 		// 关闭后的写入与 async handler 同契约返回 error 并计数
 		// (0.1.0-26 统一:此前返回 nil,调用方无从感知丢失)。
-		h.dropped.Add(1)
+		h.queue.NoteDrop(1, nil)
 		return fmt.Errorf("mebsuta/syslog: handler closed, log dropped")
 	}
 
@@ -226,11 +227,8 @@ func (h *Handler) Close() error {
 		defer close(h.drainDone)
 	}
 
-	// sendMu（close 周围的写锁）让 close 与发送在竞争检测器下
-	// 干净：没有在途 safeSend 会触碰已关闭的 channel。
-	h.sendMu.Lock()
-	close(h.buffer)
-	h.sendMu.Unlock()
+	// Queue.StartClose(写锁排除在途发送者)取代手写 sendMu+close。
+	h.queue.StartClose()
 
 	drained := make(chan struct{})
 	go func() {
@@ -240,7 +238,7 @@ func (h *Handler) Close() error {
 	select {
 	case <-drained:
 	case <-time.After(closeDrainTimeout):
-		remaining := len(h.buffer)
+		remaining := h.queue.Len()
 		h.cancel() // writeWithRetry 的 ctx 门控让剩余消息成为 no-op
 		select {
 		case <-drained:
@@ -252,8 +250,7 @@ func (h *Handler) Close() error {
 			// 调用方（0.1.0-24 修复）。
 		}
 		if remaining > 0 {
-			h.dropped.Add(int64(remaining))
-			h.errorHandler.Report(&mebsuta.HandlerError{Component: "syslog", Operation: "close", Err: fmt.Errorf("close drain timed out after %v: %d buffered records dropped", closeDrainTimeout, remaining), Dropped: int64(remaining)})
+			h.queue.NoteDrop(int64(remaining), &mebsuta.HandlerError{Component: "syslog", Operation: "close", Err: fmt.Errorf("close drain timed out after %v: %d buffered records dropped", closeDrainTimeout, remaining)})
 		}
 	}
 	h.cancel()
@@ -295,7 +292,7 @@ func (h *Handler) Flush(timeout time.Duration) error {
 func (h *Handler) drainBuffer() {
 	for {
 		select {
-		case msg, ok := <-h.buffer:
+		case msg, ok := <-h.queue.Channel():
 			if !ok {
 				return
 			}
@@ -323,7 +320,7 @@ func (h *Handler) WithGroup(name string) slog.Handler {
 // Dropped 返回因缓冲满（或 Close 有界排空期间）而丢弃的
 // 记录总数——供 mebsuta.DroppedCounter 探针使用。
 func (h *Handler) Dropped() int64 {
-	return h.dropped.Load()
+	return h.queue.Dropped()
 }
 
 func (h *Handler) SetErrorHandler(fn mebsuta.ErrorHandler) {
@@ -432,7 +429,7 @@ func (h *Handler) writeWithRetry(msg []byte) {
 			return
 		}
 		if h.closing.Load() {
-			h.dropped.Add(1)
+			h.queue.NoteDrop(1, nil)
 			return
 		}
 		// 仅在首次失败时断开并重连。后续重试复用同一连接，避免在
@@ -460,17 +457,10 @@ func (h *Handler) writeWithRetry(msg []byte) {
 			return
 		}
 	}
-	h.dropped.Add(1)
-	if h.shouldReportDrop() {
-		// 本上报发生在 worker(processQueue)goroutine 内：用户
-		// ErrorHandler 若重入 Close，同步调用会以 wg.Wait 等待本
-		// worker 退出而自死锁——只能撞满排空上界(10s)。异步投递后
-		// 重入方按 CAS 败者路径立即返回，排空照常完成(0.1.0-24)。
-		// 回调顺序不再保证(限频本就每秒至多一次)。goroutine 归属：
-		// 一次性上报，生命周期 = 回调自身，无泄漏面。
-		he := &mebsuta.HandlerError{Component: "syslog", Operation: "write", Err: fmt.Errorf("write failed after %d attempts: %w (total dropped: %d)", maxRetries, lastErr, h.dropped.Load()), Dropped: h.dropped.Load()}
-		go h.errorHandler.Report(he)
-	}
+	// 计数与限频上报由 NoteDrop 单次完成(gate 一次消费;上报异步——
+	// worker 内同步上报会让重入 Close 的用户 ErrorHandler 以 wg.Wait
+	// 等待本 worker 而自死锁,0.1.0-24)。
+	h.queue.NoteDrop(1, &mebsuta.HandlerError{Component: "syslog", Operation: "write", Err: fmt.Errorf("write failed after %d attempts: %w (total dropped)", maxRetries, lastErr)})
 }
 
 func (h *Handler) disconnect() {
@@ -505,7 +495,7 @@ func (h *Handler) processQueue() {
 
 	for {
 		select {
-		case msg, ok := <-h.buffer:
+		case msg, ok := <-h.queue.Channel():
 			if !ok {
 				return
 			}
@@ -522,7 +512,7 @@ func (h *Handler) processQueue() {
 				case <-time.After(delay):
 				case <-h.ctx.Done():
 					return
-				case msg, ok := <-h.buffer:
+				case msg, ok := <-h.queue.Channel():
 					if !ok {
 						return
 					}
@@ -547,79 +537,10 @@ func (h *Handler) processQueue() {
 	}
 }
 
-// shouldReportDrop 判断当前是否应上报丢弃：每秒至多一次
-// 上报（handlerkit.RateGate），溢出缓冲的洪水才不会被放大成每条
-// 丢弃记录一次带锁的 stderr 写。调用方总是会计数丢弃。
-func (h *Handler) shouldReportDrop() bool {
-	return h.dropGate.Allow()
-}
-
 func (h *Handler) safeSend(data []byte, level slog.Level) error {
-	// sendMu 让 Close 的 close(buffer) 与在途发送无竞争
-	//（与 database.Handler 同一模式；recover 防护已不再
-	// 需要，且即便捕获了 panic 也曾是 -race 数据竞争）。
-	//
-	// 错误报告在持锁期间收集，但在 RUnlock 之后投递：
-	// 重入 Close 的用户 ErrorHandler 会取
-	// sendMu.Lock，与我们自己的 RLock 死锁（与 filerotate 的
-	// reportRotateErrors 同一的锁外上报纪律）。
-	h.sendMu.RLock()
-	if h.closing.Load() {
-		h.sendMu.RUnlock()
-		return fmt.Errorf("mebsuta/syslog: handler closed, log dropped")
-	}
-	report, err := h.sendLocked(data, level)
-	h.sendMu.RUnlock()
-
-	if report != nil {
-		h.errorHandler.Report(report)
-	}
-	return err
-}
-
-// sendLocked 将一个帧入队到缓冲 channel。调用方必须持有
-// sendMu.RLock。第一个返回值携带待上报的 HandlerError（若有）；
-// 由调用方在释放锁后投递（见 safeSend）。
-//
-// Error+ 记录获得有界阻塞发送：先非阻塞尝试
-// （缓冲有空间的常见路径就不付 timer 分配），再用
-// 尊重 ctx 取消的 timer 有界等待——与
-// async.Handler 的 Error 发送同构。其他级别从不阻塞。
-func (h *Handler) sendLocked(data []byte, level slog.Level) (*mebsuta.HandlerError, error) {
-	if level >= slog.LevelError {
-		select {
-		case h.buffer <- data:
-			return nil, nil
-		default:
-		}
-
-		timer := time.NewTimer(h.cfg.ErrorTimeout)
-		defer timer.Stop()
-		select {
-		case h.buffer <- data:
-			return nil, nil
-		case <-h.ctx.Done():
-			h.dropped.Add(1)
-			return nil, fmt.Errorf("mebsuta/syslog: handler closing, %v record dropped", level)
-		case <-timer.C:
-			h.dropped.Add(1)
-			if h.shouldReportDrop() {
-				return &mebsuta.HandlerError{Component: "syslog", Operation: "write", Err: fmt.Errorf("buffer full timeout for %v record, dropped (total dropped: %d)", level, h.dropped.Load()), Dropped: h.dropped.Load()}, fmt.Errorf("mebsuta/syslog: buffer full timeout for %v record", level)
-			}
-			return nil, fmt.Errorf("mebsuta/syslog: buffer full timeout for %v record", level)
-		}
-	}
-
-	select {
-	case h.buffer <- data:
-		return nil, nil
-	default:
-		h.dropped.Add(1)
-		if h.shouldReportDrop() {
-			return &mebsuta.HandlerError{Component: "syslog", Operation: "write", Err: fmt.Errorf("buffer full, log dropped (total dropped: %d)", h.dropped.Load()), Dropped: h.dropped.Load()}, fmt.Errorf("mebsuta/syslog: buffer full")
-		}
-		return nil, fmt.Errorf("mebsuta/syslog: buffer full")
-	}
+	// 发送语义(关闭拒绝/丢弃计数限频上报/Error+ 有界阻塞/锁外上报)
+	// 全部由 Queue 内化(0.1.0-32,C2:四套队列骨架收敛的第一站)。
+	return h.queue.Send(data, level >= slog.LevelError, level.String())
 }
 
 func (h *Handler) formatMessage(entry logEntry) string {
