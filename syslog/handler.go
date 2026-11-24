@@ -131,7 +131,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 		reconnectEnabled: cfg.Reconnect != nil && *cfg.Reconnect,
 		dialer:           net.Dialer{Timeout: dialerTimeout},
 		hostname:         hostname,
-		queue:            handlerkit.NewQueue[[]byte](bufferSize, cfg.ErrorTimeout, ctx, errorHandler),
+		queue:            handlerkit.NewQueue[[]byte](bufferSize, cfg.ErrorTimeout, ctx, errorHandler, "syslog"),
 		flushCh:          make(chan chan struct{}),
 		drainDone:        make(chan struct{}),
 		ctx:              ctx,

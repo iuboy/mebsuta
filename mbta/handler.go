@@ -84,16 +84,13 @@ type Handler struct {
 	// 没有顺序保证，过早的 CLOSE 帧会让服务端在读完最后一个
 	// 数据流 BATCH 前就拆除连接。
 	pendingResults sync.Map
-	buffer         chan *core.SignalRecord
-	sendMu         sync.RWMutex // 缓冲发送期间 RLock；Close 的 close(buffer) 期间 Lock
+	queue          *handlerkit.Queue[*core.SignalRecord]
 	flushCh        chan chan struct{}
 	wg             sync.WaitGroup
 	ctx            context.Context
 	cancel         context.CancelFunc
 	closing        atomic.Bool
-	dropped        atomic.Int64
-	attrsDropped   atomic.Int64        // 被 wire-schema 预过滤裁掉的属性条目数
-	dropGate       handlerkit.RateGate // 丢弃上报限流：每秒至多一次
+	attrsDropped   atomic.Int64 // 被 wire-schema 预过滤裁掉的属性条目数
 	errorHandler   *handlerkit.ErrorSlot
 	hostname       string
 	// batchSizes 将在途批次的 seq（由 SendBatch 返回）映射到
@@ -126,17 +123,20 @@ func NewHandler(cfg Config) (*Handler, error) {
 		handlerkit.ReportError(mebsuta.DefaultErrorHandler(), &mebsuta.HandlerError{Component: "mbta", Operation: "init", Err: fmt.Errorf("TLS certificate verification is disabled (InsecureSkipVerify=true) — connection is vulnerable to man-in-the-middle attacks")})
 	}
 
+	// errorHandler 先建:queue 与 handler 共享同一错误槽位——
+	// SetErrorHandler 对丢弃上报(queue 内化)同样生效。
+	errorHandler := handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler())
 	h := &Handler{
 		level:     handlerkit.NewLevelGate(cfg.Level),
 		cfg:       cfg,
 		connectMu: &sync.Mutex{},
-		buffer:    make(chan *core.SignalRecord, bufferSize),
+		queue:     handlerkit.NewQueue[*core.SignalRecord](bufferSize, cfg.ErrorTimeout, ctx, errorHandler, "mbta"),
 		flushCh:   make(chan chan struct{}),
 		ctx:       ctx,
 		cancel:    cancel,
 		hostname:  hostname,
 	}
-	h.errorHandler = handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler())
+	h.errorHandler = errorHandler
 
 	// 拨号：一步完成创建客户端 + 连接。持有 connectMu 与
 	// tryReconnect 的串行化配合（同一时刻至多一个 Connect 在飞）。
@@ -157,6 +157,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 	conn.client.SetResultHandler(h.handleResult)
 	h.conn.Store(conn)
 
+	h.queue.AddWorker(1)
 	h.wg.Add(1)
 	go h.processQueue()
 
@@ -222,7 +223,7 @@ func (h *Handler) Handle(_ context.Context, r slog.Record) error {
 	if h.closing.Load() {
 		// 关闭后的写入与 async handler 同契约返回 error 并计数
 		// (0.1.0-26 统一:此前返回 nil,调用方无从感知丢失)。
-		h.dropped.Add(1)
+		h.queue.NoteDrop(1, nil)
 		return fmt.Errorf("mebsuta/mbta: handler closed, log dropped")
 	}
 
@@ -247,10 +248,8 @@ func (h *Handler) Close() error {
 		return nil
 	}
 
-	// sendMu 让 close(buffer) 与在途发送无竞争。
-	h.sendMu.Lock()
-	close(h.buffer)
-	h.sendMu.Unlock()
+	// Queue.StartClose(写锁排除在途发送者)取代手写 sendMu+close。
+	h.queue.StartClose()
 
 	// 有界排空：最终刷新最多花费 MaxRetries ×（发送 deadline
 	// + RetryDelay）——两者都有配置上限——但即使封顶后的最坏情况也可能
@@ -271,9 +270,8 @@ func (h *Handler) Close() error {
 		//（在途批次），事先对 channel 快照会造成
 		// 重复计数。排空后 channel 已关闭且无读者，
 		// len() 恰好是从未交接的记录数。
-		if remaining := len(h.buffer); remaining > 0 {
-			h.dropped.Add(int64(remaining))
-			h.reportErr("close", fmt.Errorf("close drain timed out after %v: %d buffered records dropped (in-flight batches counted separately)", h.cfg.CloseTimeout, remaining))
+		if remaining := h.queue.Len(); remaining > 0 {
+			h.queue.NoteDrop(int64(remaining), &mebsuta.HandlerError{Component: "mbta", Operation: "close", Err: fmt.Errorf("close drain timed out after %v: %d buffered records dropped (in-flight batches counted separately)", h.cfg.CloseTimeout, remaining)})
 		}
 	}
 	// 发送 CLOSE 前等待最后批次的 RESULT（见
@@ -356,7 +354,7 @@ func (h *Handler) reportErr(op string, err error) {
 // Dropped 返回因缓冲满（或 Close 有界排空期间）而丢弃的
 // 记录总数——供 mebsuta.DroppedCounter 探针使用。
 func (h *Handler) Dropped() int64 {
-	return h.dropped.Load()
+	return h.queue.Dropped()
 }
 
 func (h *Handler) SetErrorHandler(fn mebsuta.ErrorHandler) {
@@ -367,71 +365,14 @@ func (h *Handler) SetErrorHandler(fn mebsuta.ErrorHandler) {
 // 上报（handlerkit.RateGate），溢出缓冲的洪水才不会被放大成每条
 // 丢弃记录一次错误处理器调用。
 func (h *Handler) shouldReportDrop() bool {
-	return h.dropGate.Allow()
+	return h.queue.ShouldReportDrop()
 }
 
 func (h *Handler) safeSend(record *core.SignalRecord, level slog.Level) error {
-	// sendMu 让 Close 的 close(buffer) 与在途发送无竞争。
-	// 上报纪律（与 syslog/filerotate 一致）：持锁期间只构造待上报
-	// 的错误文本，RUnlock 之后再投递——重入 Close 的用户
-	// ErrorHandler 会取 sendMu 写锁，与仍持有的读锁死锁
-	//（0.1.0-24 修复：此前 reportErr 在读锁内直接调用）。
-	h.sendMu.RLock()
-	sendErr := h.sendLocked(record, level)
-	h.sendMu.RUnlock()
-
-	if sendErr != nil && h.shouldReportDrop() {
-		h.reportErr("send", sendErr)
-	}
-	return sendErr
-}
-
-// sendLocked 将一条记录入队到缓冲 channel。调用方必须持有
-// sendMu.RLock。返回值是需要上报的错误（关门控在 safeSend 锁外做）。
-func (h *Handler) sendLocked(record *core.SignalRecord, level slog.Level) error {
-	if h.closing.Load() {
-		// 在此计数（而非只在 Handle 的提前返回里），因为 closing 可能在
-		// Handle 检查与本次检查之间翻转；两条路径互斥，
-		// 每条丢弃记录恰好计一次。
-		h.dropped.Add(1)
-		return fmt.Errorf("mebsuta/mbta: handler closed, log dropped")
-	}
-
-	// Error 与 Audit（LevelAudit > LevelError）记录：以
-	// ErrorTimeout 为上界的阻塞发送，与异步 handler 一致——先试非阻塞，
-	// 健康路径就永不分配 timer，并尊重 ctx 取消，
-	// 进行中的 Close 就不能把调用方拖满整个超时。
-	if level >= slog.LevelError {
-		select {
-		case h.buffer <- record:
-			return nil
-		case <-h.ctx.Done():
-			h.dropped.Add(1)
-			return fmt.Errorf("mebsuta/mbta: handler stopped, %v record dropped (total dropped: %d)", level, h.dropped.Load())
-		default:
-		}
-
-		timer := time.NewTimer(h.cfg.ErrorTimeout)
-		defer timer.Stop()
-		select {
-		case h.buffer <- record:
-			return nil
-		case <-h.ctx.Done():
-			h.dropped.Add(1)
-			return fmt.Errorf("mebsuta/mbta: handler stopped, %v record dropped (total dropped: %d)", level, h.dropped.Load())
-		case <-timer.C:
-			h.dropped.Add(1)
-			return fmt.Errorf("mebsuta/mbta: buffer full timeout for %v record, dropped (total dropped: %d)", level, h.dropped.Load())
-		}
-	}
-
-	select {
-	case h.buffer <- record:
-		return nil
-	default:
-		h.dropped.Add(1)
-		return fmt.Errorf("mebsuta/mbta: buffer full, log dropped (total dropped: %d)", h.dropped.Load())
-	}
+	// 发送语义(关闭拒绝/丢弃计数限频上报/Error+ 有界阻塞/锁外上报)
+	// 由 Queue 内化(0.1.0-32,C2 第二站);B11 的"上报不持宿主锁"在
+	// Queue 形态下结构性成立(宿主不再持有发送锁)。
+	return h.queue.Send(record, level >= slog.LevelError, level.String())
 }
 
 func (h *Handler) processQueue() {
@@ -451,7 +392,7 @@ func (h *Handler) processQueue() {
 
 	for {
 		select {
-		case record, ok := <-h.buffer:
+		case record, ok := <-h.queue.Channel():
 			if !ok {
 				flush()
 				return
@@ -506,10 +447,7 @@ func (h *Handler) sendBatch(records []*core.SignalRecord) {
 		valid = append(valid, rec)
 	}
 	if invalid > 0 {
-		h.dropped.Add(int64(invalid))
-		if h.shouldReportDrop() {
-			h.reportErr("validate", fmt.Errorf("%d/%d records failed wire-schema validation and were dropped (total dropped: %d, first error: %v)", invalid, len(records), h.dropped.Load(), firstErr))
-		}
+		h.queue.NoteDrop(int64(invalid), &mebsuta.HandlerError{Component: "mbta", Operation: "validate", Err: fmt.Errorf("%d/%d records failed wire-schema validation and were dropped (first error: %v)", invalid, len(records), firstErr)})
 	}
 	if len(valid) == 0 {
 		return
@@ -548,10 +486,7 @@ func (h *Handler) sendBatch(records []*core.SignalRecord) {
 		// 刷新期间 ctx 存活，重试必须继续；而 cancel()
 		//（严格发生在排空结束之后）必须中止它们。
 		if h.ctx.Err() != nil {
-			h.dropped.Add(int64(len(valid)))
-			if h.shouldReportDrop() {
-				h.reportErr("send_batch", fmt.Errorf("handler stopped, %d records dropped (total dropped: %d)", len(valid), h.dropped.Load()))
-			}
+			h.queue.NoteDrop(int64(len(valid)), &mebsuta.HandlerError{Component: "mbta", Operation: "send_batch", Err: fmt.Errorf("handler stopped, %d records dropped", len(valid))})
 			return
 		}
 
@@ -568,19 +503,13 @@ func (h *Handler) sendBatch(records []*core.SignalRecord) {
 			select {
 			case <-time.After(h.cfg.RetryDelay):
 			case <-h.ctx.Done():
-				h.dropped.Add(int64(len(valid)))
-				if h.shouldReportDrop() {
-					h.reportErr("send_batch", fmt.Errorf("handler stopped, %d records dropped (total dropped: %d)", len(valid), h.dropped.Load()))
-				}
+				h.queue.NoteDrop(int64(len(valid)), &mebsuta.HandlerError{Component: "mbta", Operation: "send_batch", Err: fmt.Errorf("handler stopped, %d records dropped", len(valid))})
 				return
 			}
 		}
 	}
 
-	h.dropped.Add(int64(len(valid)))
-	if h.shouldReportDrop() {
-		h.reportErr("send_batch", fmt.Errorf("failed after %d attempts, %d records dropped (total dropped: %d)", h.cfg.MaxRetries, len(valid), h.dropped.Load()))
-	}
+	h.queue.NoteDrop(int64(len(valid)), &mebsuta.HandlerError{Component: "mbta", Operation: "send_batch", Err: fmt.Errorf("failed after %d attempts, %d records dropped", h.cfg.MaxRetries, len(valid))})
 }
 
 // trackBatchSize 记录一个成功写上线的批次携带的记录数。
@@ -657,10 +586,7 @@ func (h *Handler) handleResult(seq uint64, level string, code uint32, correlatio
 		// 在途槽位到期且无终态，而我们在 result
 		// 层从不重发，两种情况下批次都不可挽回。
 		if n := h.takeBatchSize(seq); n > 0 {
-			h.dropped.Add(int64(n))
-			if h.shouldReportDrop() {
-				h.reportErr("result", fmt.Errorf("server terminal result %s (code %d) for seq %d: %d records dropped (total dropped: %d)", level, code, seq, n, h.dropped.Load()))
-			}
+			h.queue.NoteDrop(int64(n), &mebsuta.HandlerError{Component: "mbta", Operation: "result", Err: fmt.Errorf("server terminal result %s (code %d) for seq %d: %d records dropped", level, code, seq, n)})
 		}
 	}
 	if h.cfg.OnResult != nil {

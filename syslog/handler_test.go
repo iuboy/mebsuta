@@ -306,7 +306,7 @@ func newTestHandler(t *testing.T) *Handler {
 		cfg:          cfg,
 		hostname:     "testhost",
 		location:     time.UTC,
-		queue:        handlerkit.NewQueue[[]byte](1000, time.Second, context.Background(), eh),
+		queue:        handlerkit.NewQueue[[]byte](1000, time.Second, context.Background(), eh, "syslog"),
 		errorHandler: eh,
 	}
 }

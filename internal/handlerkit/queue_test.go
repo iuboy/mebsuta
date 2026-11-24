@@ -16,7 +16,7 @@ import (
 func newTestQueue(t *testing.T, capacity int) (*Queue[int], *ErrorSlot) {
 	t.Helper()
 	eh := NewErrorSlot(nil)
-	return NewQueue[int](capacity, 50*time.Millisecond, context.Background(), eh), eh
+	return NewQueue[int](capacity, 50*time.Millisecond, context.Background(), eh, "test"), eh
 }
 
 // TestQueue_SendAndDrain:入队的记录按序从 Channel 产出；关闭后
@@ -98,7 +98,7 @@ func TestQueue_WorkerLifecycle(t *testing.T) {
 // 投递——带 Dropped 幅值。
 func TestQueue_ErrorHandlerReceivesReport(t *testing.T) {
 	eh := NewErrorSlot(nil)
-	q := NewQueue[int](1, 50*time.Millisecond, context.Background(), eh)
+	q := NewQueue[int](1, 50*time.Millisecond, context.Background(), eh, "test")
 
 	var got *HandlerError
 	eh.Store(func(he *HandlerError) { got = he })
@@ -113,7 +113,7 @@ func TestQueue_ErrorHandlerReceivesReport(t *testing.T) {
 // 发送立即放弃(Close 排空上界的联动面)。
 func TestQueue_CtxCancelAbortsCriticalSend(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	q := NewQueue[int](1, 5*time.Second, ctx, NewErrorSlot(nil))
+	q := NewQueue[int](1, 5*time.Second, ctx, NewErrorSlot(nil), "test")
 	require.NoError(t, q.Send(1, true, "Error"))
 
 	go func() {
@@ -174,7 +174,7 @@ func TestQueue_ClosingFromWorker(t *testing.T) {
 // 不再投递(计数仍准确)。
 func TestQueue_ReportGateLimits(t *testing.T) {
 	eh := NewErrorSlot(nil)
-	q := NewQueue[int](1, 50*time.Millisecond, context.Background(), eh)
+	q := NewQueue[int](1, 50*time.Millisecond, context.Background(), eh, "test")
 	var reports atomic.Int64
 	eh.Store(func(*HandlerError) { reports.Add(1) })
 

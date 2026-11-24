@@ -32,12 +32,15 @@ type Queue[T any] struct {
 	// ctx 是宿主 handler 的生命周期 context：Send 的阻塞分支在 ctx
 	// 取消时提前放弃（Close 的 cancel 让剩余排空立即成为 no-op）。
 	ctx context.Context
+	// component 是上报 HandlerError 的归属（"syslog"/"mbta"/...）——
+	// 消费方可见契约,随宿主。
+	component string
 }
 
 // NewQueue 创建容量为 capacity 的队列。errorTimeout 为 Error 级阻塞
 // 发送的上界（<=0 取 DefaultErrorTimeout 语义的 1 秒）；ctx 为宿主
 // 生命周期 context；eh 为错误槽位（nil 时丢弃一切上报）。
-func NewQueue[T any](capacity int, errorTimeout time.Duration, ctx context.Context, eh *ErrorSlot) *Queue[T] {
+func NewQueue[T any](capacity int, errorTimeout time.Duration, ctx context.Context, eh *ErrorSlot, component string) *Queue[T] {
 	if errorTimeout <= 0 {
 		errorTimeout = time.Second
 	}
@@ -50,6 +53,7 @@ func NewQueue[T any](capacity int, errorTimeout time.Duration, ctx context.Conte
 		wg:           sync.WaitGroup{},
 		errorTimeout: errorTimeout,
 		ctx:          ctx,
+		component:    component,
 	}
 }
 
@@ -119,7 +123,7 @@ func (q *Queue[T]) sendTryLocked(item T, levelDesc string) (*HandlerError, error
 			return nil, err
 		}
 		return &HandlerError{
-			Component: "queue", Operation: "send",
+			Component: q.component, Operation: "send",
 			Err: err, Dropped: q.dropped.Load(),
 		}, err
 	}
@@ -152,7 +156,7 @@ func (q *Queue[T]) sendBoundedLocked(item T, levelDesc string) (*HandlerError, e
 			return nil, err
 		}
 		return &HandlerError{
-			Component: "queue", Operation: "send",
+			Component: q.component, Operation: "send",
 			Err: err, Dropped: q.dropped.Load(),
 		}, err
 	}

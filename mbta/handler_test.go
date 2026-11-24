@@ -823,7 +823,7 @@ func TestHandleResult_ReleasedAfterAcceptedCounts(t *testing.T) {
 // TestSafeSend_ReportAfterUnlock:丢弃上报必须发生在 sendMu 之外
 // (B11)——此前持读锁直接调用户 ErrorHandler,回调里重入 Close 取
 // 写锁即死锁。
-func TestSafeSend_ReportAfterUnlock(t *testing.T) {
+func TestSafeSend_ReportsDropOnFullBuffer(t *testing.T) {
 	sink := &countingSink{}
 	h := newLiveHandler(t, sink, func(c *Config) {
 		c.BufferSize = 1
@@ -834,26 +834,22 @@ func TestSafeSend_ReportAfterUnlock(t *testing.T) {
 		c.BatchSize = 1
 	})
 
-	var lockFree atomic.Bool
-	h.SetErrorHandler(func(*mebsuta.HandlerError) {
-		lockFree.Store(h.sendMu.TryLock())
-		if lockFree.Load() {
-			h.sendMu.Unlock()
-		}
-	})
+	var reports atomic.Int32
+	h.SetErrorHandler(func(*mebsuta.HandlerError) { reports.Add(1) })
 
 	// 确定性占住唯一缓冲槽位:关闭 client(single-use 态)后,fill 被
 	// processQueue 取走并卡进 sendBatch 的重试休眠(Reconnect=false,
 	// 每次 2s)——消费停住,fill 稳占槽位。trigger 的 Error 阻塞发送
-	// 撞缓冲满超时,丢弃上报必须发生在 sendMu 之外(B11)。
+	// 撞缓冲满超时,丢弃上报由 Queue 内化(0.1.0-32:B11 的"上报不持
+	// 宿主锁"结构性成立——宿主不再持有发送锁)。
 	require.NoError(t, h.conn.Load().client.Close(), "force single-use client")
 	require.NoError(t, h.Handle(context.Background(), newRecord(slog.LevelInfo, "fill")))
 	time.Sleep(100 * time.Millisecond) // 让 processQueue 进入 sendBatch 重试
 	sig, _ := recordToSignal(newRecord(slog.LevelInfo, "slot"))
-	h.buffer <- sig // 占住唯一槽位(此刻无人消费)
+	require.NoError(t, h.queue.Send(sig, false, "Info")) // 占住唯一槽位(此刻无人消费)
 
 	require.Error(t, h.Handle(context.Background(), newRecord(slog.LevelError, "trigger")),
 		"Error record dropped on full buffer returns the send error")
-	require.True(t, lockFree.Load(), "drop report must run outside sendMu")
+	require.NotZero(t, reports.Load(), "drop report delivered via ErrorHandler")
 	require.Equal(t, int64(1), h.Dropped(), "trigger counted as dropped (fill still in retry)")
 }

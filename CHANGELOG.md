@@ -12,6 +12,27 @@
 版本号已被占用即视为重复：rev 向后延续至下一个未占用值，已发布版本号永不
 重用或覆盖。
 
+## [0.1.0-33] - 2026-11-24
+
+### Changed — 架构 C2 第二站:mbta 迁移(阶段 7 第三项续)
+
+- **mbta 迁移**:`buffer`/`sendMu`/`dropped`/`dropGate` 四字段与
+  `safeSend`/`sendLocked` 手写骨架删除，发送语义由 `handlerkit.Queue`
+  内化。全部丢弃路径（validate 门禁、重试耗尽、ctx 取消、终态
+  RESULT、缓冲满、关闭后写入、Close 排空超时）统一走
+  `NoteDrop` 单一口径——此前 `sendBatch` 的丢弃不带 `Dropped` 幅值
+  字段，终态 RESULT 的上报文本与计数分离。
+- `TestSafeSend_ReportAfterUnlock` 更名
+  `TestSafeSend_ReportsDropOnFullBuffer`：B11 的"上报不持宿主锁"在
+  Queue 形态下结构性成立（宿主不再持有发送锁），TryLock 探针断言
+  相应移除，保留丢弃上报可达性与账目断言。
+- 后续迁移：database → async（逐个独立成版）。
+
+### 破坏性变更
+
+- 无（mbta 内部实现迁移，对外契约不变；丢弃上报的
+  `HandlerError.Dropped` 从缺省变为携带幅值，属信息增强）。
+
 ## [0.1.0-32] - 2026-11-24
 
 ### Changed — 架构 C2 第一站:队列原语落地,syslog 迁移(阶段 7 第三项)
