@@ -15,9 +15,10 @@
 
 `sync.Pool` ×4（JSON 编码/属性映射/database fields/syslog builder）、
 `handlerSeq`、`DefaultErrorHandler`（带锁可替换）、`defaultIDGen`（ULID）。
-metric 门面不自建 instrument 缓存（0.1.0-22 起每次经 `otel.Meter` 解析）：
-门面缓存会绑死创建时的 provider，代次轮换后旧名字写进已 Shutdown 的旧
-provider——otel 全局是唯一事实源，SDK meter 自身按名缓存 instrument。
+span/metric 门面（0.1.0-29 起 `telemetry.(*Telemetry)` 实例方法）在实例内
+缓存 instrument：缓存归实例所有、随实例 Shutdown 作废——代次轮换（新
+`Start` = 新实例 = 新缓存）后旧名字写进已关停旧 provider 的教训
+（0.1.0-22 的根包全局缓存）在实例形态下结构性消失。
 
 ## 已知局限（知情记录）
 

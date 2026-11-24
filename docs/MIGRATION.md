@@ -4,7 +4,7 @@
 旧世系（v0.1.0–v0.8.0 及 monorepo 时代）无兼容关系，迁移说明见 CHANGELOG
 末尾的历史记录。
 
-## 当前破坏性变更迁移（v0.1.0-21…31）
+## 当前破坏性变更迁移（v0.1.0-21…35）
 
 ### v0.1.0-22：错误处理器形态
 - `DefaultErrorHandler` 读写改函数：读 `DefaultErrorHandler()`、写
@@ -42,5 +42,17 @@
   `TLS *mebsuta.TLSConfig`。
 - `mbta.Config.CAFile/CertFile/KeyFile/ServerName/InsecureSkipVerify` →
   `TLS *mebsuta.TLSConfig`。
+
+### v0.1.0-34：database 关闭后写入与丢弃可见
+- database handler 关闭后 `Handle` 返回 error（此前静默 nil，0.1.0-26
+  统一契约的补全）；积压满的丢弃同样返回 error。依赖"丢弃静默成功"
+  的调用方改为接受返回值或显式忽略。
+- 丢弃报告文本 "backlog full: …" → 队列统一文案 "buffer full, …"。
+
+### v0.1.0-35：async 缓冲满丢弃可见
+- async handler 非 Error 级缓冲满丢弃从静默 nil 变为返回 error（四个
+  网络 handler 契约收口）。关闭后写入文案 "async handler is closed,
+  log dropped" → "queue closed, …"；溢出文案 → "buffer full, <LEVEL>
+  record dropped"。
 
 完整的逐版本明细见 [CHANGELOG](../CHANGELOG.md)。
