@@ -12,6 +12,32 @@
 版本号已被占用即视为重复：rev 向后延续至下一个未占用值，已发布版本号永不
 重用或覆盖。
 
+## [0.1.0-35] - 2026-11-24
+
+### Changed — 架构 C2 第四站:async 迁移(阶段 7 第三项收尾)
+
+- **async 迁移**:`ch` channel/`sendMu`/`closed`/`dropped`/`dropGate`
+  五字段与 `enqueueLocked`/`shouldReportDrop` 手写骨架删除，发送
+  语义由 `handlerkit.Queue` 内化；`run` 从 `queue.Channel()` 消费，
+  `Close` 的 CAS+拆锁改为 `queue.StartClose()` + `wg.Wait()` +
+  `cancel()`（先排空再取消的顺序不变）。C2 四站（syslog → mbta →
+  database → async）至此完成——同一队列骨架不再有四份漂移的副本。
+- `asyncGroupHandler.Handle` 的关闭快路径删除：group 路径与普通
+  路径一样由队列统一拒绝、计数。
+- `processErrors`/`errGate`（内层 Handle 失败的独立计数与限流）保留
+  在 handler 侧——与丢弃限流分闸的设计意图不变。
+
+### 破坏性变更
+
+- **缓冲满的丢弃返回 error**：此前 `Handle` 对非 Error 级的溢出丢弃
+  静默返回 nil（仅计数+限频上报）；现在与 database/syslog/mbta 一致
+  地返回 error（0.1.0-26 统一契约收口）。Error/Audit 级的超时丢弃
+  此前已返回 error，不变。
+- 关闭后写入的错误文案从 "async handler is closed, log dropped"
+  变为队列统一文案 "queue closed, …"；溢出丢弃文案从
+  "buffer full, log dropped" 变为 "buffer full, <LEVEL> record
+  dropped"。
+
 ## [0.1.0-34] - 2026-11-24
 
 ### Changed — 架构 C2 第三站:database 迁移(阶段 7 第三项续)

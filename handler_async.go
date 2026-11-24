@@ -34,20 +34,15 @@ type asyncRecord struct {
 // 不要包裹 syslog.Handler 或 database.Handler——它们自带异步机制。
 type AsyncHandler struct {
 	handlerCore
-	inner        slog.Handler
-	errorTimeout time.Duration
-	ch           chan asyncRecord
-	sendMu       sync.RWMutex // channel 发送期间 RLock；Close 的 close(ch) 期间 Lock
-	wg           sync.WaitGroup
-	ctx          context.Context
-	cancel       context.CancelFunc
-	closed       atomic.Bool
-	dropped      atomic.Int64
-	dropGate     handlerkit.RateGate // 丢弃上报限流：每秒至多一次，携带累计数
+	inner slog.Handler
+	queue *handlerkit.Queue[asyncRecord] // 有界缓冲：发送/关闭互斥、丢弃计数与上报限频都在 Queue 内
+	wg    sync.WaitGroup
+	ctx   context.Context
+	cancel context.CancelFunc
 	// processErrors 统计内层 handler 的 Handle 失败次数；errGate
 	// 把它们的上报限制为每秒一次（见 shouldReportProcessError）。
 	processErrors atomic.Int64
-	errGate       handlerkit.RateGate // 处理错误上报限流（与 dropGate 独立）
+	errGate       handlerkit.RateGate // 处理错误上报限流（与 Queue 的丢弃限流独立）
 	errorHandler  *handlerkit.ErrorSlot
 }
 
@@ -89,15 +84,15 @@ func NewAsyncHandler(inner slog.Handler, cfg AsyncConfig) (slog.Handler, error) 
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	eh := handlerkit.NewErrorSlot(DefaultErrorHandler())
 
 	h := &AsyncHandler{
 		handlerCore:  newHandlerCore(),
 		inner:        inner,
-		errorTimeout: validated.ErrorTimeout,
-		ch:           make(chan asyncRecord, bufferSize),
+		queue:        handlerkit.NewQueue[asyncRecord](bufferSize, validated.ErrorTimeout, ctx, eh, "async"),
 		ctx:          ctx,
 		cancel:       cancel,
-		errorHandler: handlerkit.NewErrorSlot(DefaultErrorHandler()),
+		errorHandler: eh,
 	}
 	h.wg.Add(1)
 	go h.run()
@@ -120,12 +115,10 @@ func (h *AsyncHandler) Enabled(ctx context.Context, level slog.Level) bool {
 	return h.inner.Enabled(ctx, level)
 }
 
-// Handle 实现 slog.Handler。
+// Handle 实现 slog.Handler。关闭后的写入由队列拒绝：计入 Dropped()
+// 并返回 error（0.1.0-26 统一契约）；缓冲满的丢弃同样以返回值可见
+// （此前丢弃路径静默返回 nil）。
 func (h *AsyncHandler) Handle(ctx context.Context, r slog.Record) error {
-	if h.closed.Load() {
-		h.dropped.Add(1)
-		return fmt.Errorf("async handler is closed, log dropped")
-	}
 	return h.enqueueSnapshot(ctx, r, h.inner)
 }
 
@@ -182,83 +175,15 @@ func snapshotAsyncAttr(attr slog.Attr) slog.Attr {
 	return attr
 }
 
-// shouldReportDrop 判断是否应立即上报丢弃（每秒至多一次，携带累计数）。
-// 若无限流，缓冲溢出的洪峰会为每条丢弃记录触发一次带锁 stderr 写入
-// ——对攻击流量的 1:1 放大。
-func (h *AsyncHandler) shouldReportDrop() int64 {
-	if !h.dropGate.Allow() {
-		return 0
-	}
-	return h.dropped.Load()
-}
+// shouldReportDrop 已随 0.1.0-35（队列迁移）删除：丢弃计数与限频
+// 上报都在 handlerkit.Queue 内部完成。
 
 func (h *AsyncHandler) sendRecordInner(ar asyncRecord) error {
-	// sendMu 与 database.Handler 一致：发送持读锁（可并发），Close 在
-	// close(ch) 周围持写锁。这让 close 与发送的竞争对 race 检测器干净，
-	// 无需依赖 recover——只要任一发送者持有读锁，Close 就无法关闭
-	// channel，向已关闭 channel 发送的 panic 在结构上不可能发生。
-	h.sendMu.RLock()
-	report, err := h.enqueueLocked(ar)
-	h.sendMu.RUnlock()
-
-	// 在锁外上报——与 filerotate.Writer 轮转错误（M4）相同的纪律：
-	// 若 ErrorHandler 重入本 handler（如 Close，或把被上报的错误经同一
-	// 条链记录日志），会与回调期间仍持有的读锁死锁。
-	if report != nil {
-		h.errorHandler.Report(report)
-	}
-	return err
-}
-
-// enqueueLocked 在 sendMu 读锁持有期间执行 channel 发送。
-// 错误上报从不在行内发出：而是返回给调用方，由其在释放锁后分发。
-func (h *AsyncHandler) enqueueLocked(ar asyncRecord) (*HandlerError, error) {
-	if h.closed.Load() {
-		h.dropped.Add(1)
-		return nil, fmt.Errorf("async handler is closed, log dropped")
-	}
-
-	// Error 与 Audit（LevelAudit > LevelError）记录：阻塞发送，受
-	// ErrorTimeout 限定。其他级别用非阻塞发送，缓冲满即丢弃。
-	if ar.Level >= slog.LevelError {
-		// 先尝试非阻塞发送，避免常见路径上的定时器分配。
-		select {
-		case h.ch <- ar:
-			return nil, nil
-		case <-h.ctx.Done():
-			return nil, fmt.Errorf("async handler is closed, log dropped")
-		default:
-		}
-
-		timer := time.NewTimer(h.errorTimeout)
-		defer timer.Stop()
-		select {
-		case h.ch <- ar:
-			return nil, nil
-		case <-h.ctx.Done():
-			return nil, fmt.Errorf("async handler is closed, log dropped")
-		case <-timer.C:
-			h.dropped.Add(1)
-			err := fmt.Errorf("mebsuta: buffer full timeout for %v record after %v, dropped (total: %d)", ar.Level, h.errorTimeout, h.dropped.Load())
-			if total := h.shouldReportDrop(); total > 0 {
-				return &HandlerError{Component: "async", Operation: "process", Err: err, Dropped: total}, err
-			}
-			return nil, err
-		}
-	}
-
-	select {
-	case h.ch <- ar:
-		return nil, nil
-	case <-h.ctx.Done():
-		return nil, fmt.Errorf("async handler is closed, log dropped")
-	default:
-		h.dropped.Add(1)
-		if total := h.shouldReportDrop(); total > 0 {
-			return &HandlerError{Component: "async", Operation: "send", Err: fmt.Errorf("buffer full, log dropped (total dropped: %d)", total), Dropped: total}, nil
-		}
-		return nil, nil
-	}
+	// 发送/关闭互斥（发送持读锁、StartClose 持写锁）、Error/Audit 级
+	// 有界阻塞发送、丢弃计数与锁外限频上报都在 Queue 内（0.1.0-35，
+	// C2）——锁外上报纪律与 filerotate.Writer（M4）相同：重入 Close
+	// 的用户回调不会与读锁死锁。
+	return h.queue.Send(ar, ar.Level >= slog.LevelError, ar.Level.String())
 }
 
 // WithAttrs 实现 slog.Handler。
@@ -280,22 +205,16 @@ func (h *AsyncHandler) WithGroup(name string) slog.Handler {
 
 // Close 实现 io.Closer。
 //
-// 先排空再取消：close(ch) 让 run() 处理每条已缓冲记录，wg.Wait() 在
-// 最终写完成后才返回。早先 cancel() 优先的顺序会让感知 ctx 的内层
-// handler 在排空期间看到已取消的 context 而丢弃最后一批。sendMu
-// （close(ch) 周围持写锁）保证没有在途发送者会撞上已关闭的 channel，
-// 因此排空起点与 database.Handler 一样对 race 检测器干净。
+// 先排空再取消：queue.StartClose() 让 run() 处理每条已缓冲记录
+// （写锁排除所有在途发送者后关闭底层 channel），wg.Wait() 在最终写
+// 完成后才返回。早先 cancel() 优先的顺序会让感知 ctx 的内层 handler
+// 在排空期间看到已取消的 context 而丢弃最后一批。
 //
-// 在 CAS 竞争中落败的 Close（并发的第二次 Close）仍会等待 wg：契约
-// 是 Close 只在它之前接受的每条记录都被刷写后才返回，因此落败者在
-// 胜者的排空仍在进行时不得返回。worker 退出后 wg.Wait 是幂等的，
-// cancel 也容忍重复调用，两条路径收敛于同一收尾。
+// 并发落败的 Close（第二次 Close）仍会等待 wg：契约是 Close 只在它
+// 之前接受的每条记录都被刷写后才返回。StartClose 幂等、wg.Wait 可
+// 重入、cancel 容忍重复调用，两条路径收敛于同一收尾。
 func (h *AsyncHandler) Close() error {
-	if h.closed.CompareAndSwap(false, true) {
-		h.sendMu.Lock()
-		close(h.ch) // 安全：写锁排除所有在途发送者
-		h.sendMu.Unlock()
-	}
+	h.queue.StartClose()
 	h.wg.Wait()
 	h.cancel()
 	return nil
@@ -309,14 +228,15 @@ func (h *AsyncHandler) unwrapHandler() slog.Handler {
 	return h.inner
 }
 
-// Dropped 返回因缓冲溢出而丢弃的记录总数。
+// Dropped 返回因缓冲溢出、超时丢弃与关闭后写入而丢失的记录总数
+// （单一事实源是内部 Queue）。
 func (h *AsyncHandler) Dropped() int64 {
-	return h.dropped.Load()
+	return h.queue.Dropped()
 }
 
 func (h *AsyncHandler) run() {
 	defer h.wg.Done()
-	for ar := range h.ch {
+	for ar := range h.queue.Channel() {
 		r := slog.NewRecord(ar.Time, ar.Level, ar.Message, ar.PC)
 		r.AddAttrs(ar.Attrs...)
 		h.processRecord(ar, r)
@@ -405,17 +325,14 @@ type asyncGroupHandler struct {
 }
 
 func (h *asyncGroupHandler) Handle(ctx context.Context, r slog.Record) error {
-	if h.closed.Load() {
-		h.dropped.Add(1) // 与 AsyncHandler.Handle 对齐：关闭后的丢弃也计数
-		return fmt.Errorf("async handler is closed, log dropped")
-	}
 	// 用 RecordWithGroupAttrs 只给记录属性加 group 前缀，同时把预设
 	// 属性（h.attrs）保留在根层级。这符合 slog 契约：在 WithGroup
 	// 之前添加的属性不在 group 内。转发给未分组的 inner（h.inner）
 	// 而非 h.groupInner，因为 RecordWithGroupAttrs 已手工应用了前缀。
 	// 取消剥离与属性快照由共用的 enqueueSnapshot 完成——group 路径
 	// 此前转发原始请求 ctx，导致感知 ctx 的内层 handler 丢弃 Close
-	// 排空期间入队的记录（正是普通路径修复过的 bug）。
+	// 排空期间入队的记录（正是普通路径修复过的 bug）。关闭后的写入
+	// 由队列统一拒绝并计数。
 	grouped := handlerkit.RecordWithGroupAttrs(r, h.group, h.attrs)
 	return h.AsyncHandler.enqueueSnapshot(ctx, grouped, h.inner)
 }
