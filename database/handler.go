@@ -36,30 +36,45 @@ const (
 	insertChunkRows = 1000
 )
 
-// shouldReportDrop 判断当前是否应上报丢弃：每秒至多一次
-// （handlerkit.RateGate）。调用方无论如何都必须递增 h.dropped——
-// 计数器记录每次丢失，限流器只管上报。
+// shouldReportDrop 判断当前是否应上报丢弃：每秒至多一次（队列的
+// RateGate）。签名跳过等队列外上报沿用同一限流节奏——计数由各自
+// 的计数器负责，限流器只管上报。
 func (h *Handler) shouldReportDrop() bool {
-	return h.dropGate.Allow()
+	return h.queue.ShouldReportDrop()
+}
+
+// initQueue 构造期装配有界队列：容量、Error 级阻塞上界与生命周期
+// context 取自宿主，错误槽位与 NewHandler 共享。测试手拼的 Handler
+// 也经它入队；ctx/errorHandler 缺省时回退（Background / 无收件人）。
+func (h *Handler) initQueue(capacity int) {
+	ctx := h.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	eh := h.errorHandler
+	if eh == nil {
+		eh = handlerkit.NewErrorSlot(nil)
+	}
+	h.queue = handlerkit.NewQueue[dbLogEntry](capacity, h.cfg.ErrorTimeout, ctx, eh, "database")
 }
 
 // dbLogEntry 已移至 schema.go（OTel 对齐的 v2 形态）。
 
 // Handler 经 GORM 将日志记录批量写入 PostgreSQL 或 openGauss 数据库。
 type Handler struct {
-	level    handlerkit.LevelGate
-	cfg      Config
-	db       *gorm.DB
-	table    string
-	entries  chan dbLogEntry
-	ctx      context.Context
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
-	closed   atomic.Bool
-	sendMu   sync.RWMutex // channel 发送期间 RLock；close 期间 Lock
+	level  handlerkit.LevelGate
+	cfg    Config
+	db     *gorm.DB
+	table  string
+	queue  *handlerkit.Queue[dbLogEntry] // 有界积压：发送/关闭互斥、丢弃计数与上报限频都在 Queue 内
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+	closed atomic.Bool
+	// errCount 统计丢弃与操作失败事件（丢记录、flush 重试失败、
+	// relay 标记/扫描失败）——与 Queue.Dropped 的“丢失条数”口径
+	// 互补：一次批次失败是一个事件、N 条丢失。
 	errCount atomic.Int64
-	dropped  atomic.Int64
-	dropGate handlerkit.RateGate // 丢弃上报限流：每秒至多一次
 	// 事务双写：relay 目标（一致性关闭时为 nil）与扫描器停止
 	// 信号。scanStop 在 Close 中于 wg.Wait 之前关闭，扫描器
 	// goroutine 无需等待 cancel() 即可退出（cancel() 只在 wg.Wait
@@ -101,13 +116,13 @@ func NewHandler(cfg Config) (*Handler, error) {
 		cfg:     cfg,
 		db:      gdb,
 		table:   cfg.Table,
-		entries: make(chan dbLogEntry, cfg.BatchSize*10),
 		ctx:     ctx,
 		cancel:  cancel,
 		relayTo: cfg.RelayTo,
 	}
 	eh := mebsuta.DefaultErrorHandler()
 	h.errorHandler = handlerkit.NewErrorSlot(eh)
+	h.initQueue(cfg.BatchSize * 10)
 
 	if cfg.warnNoTLS {
 		handlerkit.ReportError(eh, &mebsuta.HandlerError{Component: "database", Operation: "init", Err: fmt.Errorf("database connection has no TLS/SSL configured — log data will be transmitted in plaintext")})
@@ -147,75 +162,23 @@ func (h *Handler) Enabled(_ context.Context, level slog.Level) bool {
 
 // Handle 实现 slog.Handler。
 func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
-	if h.closed.Load() {
-		// 统计关闭后被静默丢弃的记录，让损失至少
-		// 在指标中可见，而不是不可见的 nil。
-		h.dropped.Add(1)
-		return nil
-	}
-
 	entry := h.recordToDBEntry(ctx, r)
 	return h.sendEntry(entry, r.Level)
 }
 
-// sendEntry 将条目发送到后台 channel。
+// sendEntry 将条目入队到后台队列。发送/关闭互斥、Error 级有界阻塞、
+// 丢弃计数与限频上报都在 handlerkit.Queue 内（0.1.0-34，C2）——此前
+// 本文件自持 RWMutex+channel+gate 的四件套与 async/syslog/mbta 各有
+// 一份副本，缺陷落在副本之间。
 //
-// 使用 RWMutex：发送取读锁（并发——多个 goroutine
-// 可同时发送），Close 取写锁（独占——等待在途
-// 发送结束后再关闭 channel）。这消除了旧的 closeMu 方案——它把所有
-// 发送串行化在单一互斥锁之后，每条 Error 级记录最多
-// 阻塞 Close 5 秒。
+// 关闭后的写入由队列拒绝：计入 Dropped() 并返回 error（0.1.0-26 的
+// 统一契约——本 handler 此前返回 nil，损失不可见）。
 func (h *Handler) sendEntry(entry dbLogEntry, level slog.Level) error {
-	if h.closed.Load() {
-		h.dropped.Add(1)
-		return nil
-	}
-
-	h.sendMu.RLock()
-	defer h.sendMu.RUnlock()
-
-	if h.closed.Load() {
-		h.dropped.Add(1)
-		return nil
-	}
-
-	if level >= slog.LevelError {
-		// 先尝试非阻塞发送，常见路径避免 timer 分配。
-		select {
-		case h.entries <- entry:
-			return nil
-		default:
-		}
-
-		timer := time.NewTimer(h.cfg.ErrorTimeout)
-		defer timer.Stop()
-		select {
-		case h.entries <- entry:
-			return nil
-		case <-timer.C:
-			// 此时持有 sendMu（读锁），Close 无法并发关闭 channel。
-			// 到达这里的唯一原因就是积压已满。
-			h.errCount.Add(1)
-			h.dropped.Add(1)
-			if h.shouldReportDrop() {
-				h.errorHandler.Report(&mebsuta.HandlerError{Component: "database", Operation: "write", Err: fmt.Errorf("backlog full: %v record dropped after %v wait (buffer: %d/%d, total dropped: %d)", level, h.cfg.ErrorTimeout, len(h.entries), cap(h.entries), h.dropped.Load()), Dropped: h.dropped.Load()})
-			}
-			return nil
-		}
-	}
-
-	// 非 Error 级别：非阻塞发送，缓冲满即丢弃。
-	select {
-	case h.entries <- entry:
-		return nil
-	default:
+	err := h.queue.Send(entry, level >= slog.LevelError, level.String())
+	if err != nil {
 		h.errCount.Add(1)
-		h.dropped.Add(1)
-		if h.shouldReportDrop() {
-			h.errorHandler.Report(&mebsuta.HandlerError{Component: "database", Operation: "write", Err: fmt.Errorf("backlog full: log dropped (buffer: %d/%d, total dropped: %d)", len(h.entries), cap(h.entries), h.dropped.Load()), Dropped: h.dropped.Load()})
-		}
-		return nil
 	}
+	return err
 }
 
 // WithAttrs 实现 slog.Handler。
@@ -230,12 +193,10 @@ func (h *Handler) WithGroup(name string) slog.Handler {
 
 // Close 实现 io.Closer。
 //
-// 取写锁等待所有在途 sendEntry 调用结束，
-// 再关闭 channel。这在竞争检测器下干净（不同于基于 recover 的
-// 方案），且允许并发发送（读锁共享）。channel 关闭
-// 通知 run() 以存活的 context 排空并刷出剩余记录；
-// cancel() 最后调用。若最终 flush 永久丢失了
-// 批次，该错误从 Close 返回而非凭空消失。
+// 队列的 StartClose 以写锁排除所有在途发送者后关闭底层
+// channel（幂等）。channel 关闭通知 run() 以存活的
+// context 排空并刷出剩余记录；cancel() 最后调用。若最终
+// flush 永久丢失了批次，该错误从 Close 返回而非凭空消失。
 func (h *Handler) Close() error {
 	if !h.closed.CompareAndSwap(false, true) {
 		// 幂等但非即时：等待赢得 CAS 的那个 Close 完成其
@@ -246,9 +207,7 @@ func (h *Handler) Close() error {
 		h.wg.Wait()
 		return nil
 	}
-	h.sendMu.Lock()
-	close(h.entries) // 安全：写锁保证没有并发发送
-	h.sendMu.Unlock()
+	h.queue.StartClose() // 写锁保证没有并发发送
 	// 在 wg.Wait 之前通知 relay 扫描器：它若等待
 	// cancel()（只在 wg.Wait 之后触发）会让 Close 死锁。
 	// 扫描器的停止路径会做一次有界的最终扫描。
@@ -285,14 +244,14 @@ func (h *Handler) run(batchSize int, batchInterval, retryDelay time.Duration) {
 
 	var batch []dbLogEntry
 
-	// run() 只经 channel 关闭（!ok 路径）退出。它不监听
-	// h.ctx.Done()，这样 Close() 才能：(1) close(h.entries) 通知
+	// run() 只经队列关闭（!ok 路径）退出。它不监听
+	// h.ctx.Done()，这样 Close() 才能：(1) StartClose 关闭队列通知
 	// run 退出，(2) wg.Wait() 等待排空+刷盘以存活的
 	// context 完成，(3) h.cancel() 释放资源。若 run() 经
 	// ctx.Done() 退出，最终 flush 会使用已取消的 context 并丢数据。
 	for {
 		select {
-		case entry, ok := <-h.entries:
+		case entry, ok := <-h.queue.Channel():
 			if !ok {
 				h.setFlushErr(h.flush(batch, retryDelay))
 				return
@@ -369,19 +328,19 @@ func (h *Handler) flush(batch []dbLogEntry, retryDelay time.Duration) error {
 			case <-time.After(retryDelay):
 			case <-h.ctx.Done():
 				lost := fmt.Errorf("database: batch of %d records lost: shutdown cancelled flush retry", len(batch))
-				h.dropped.Add(int64(len(batch)))
 				h.setFlushErr(lost)
-				h.errorHandler.Report(&mebsuta.HandlerError{Component: "database", Operation: "batch", Err: lost, Dropped: h.dropped.Load()})
+				// 队列外丢弃走 NoteDrop：计数与限频上报同一口径
+				// （Dropped() 的单一事实源是 Queue）。
+				h.queue.NoteDrop(int64(len(batch)), &mebsuta.HandlerError{Component: "database", Operation: "batch", Err: lost, Records: len(batch)})
 				return lost
 			}
 		}
 	}
-	// 重试耗尽：整批不可挽回地丢失——计入 dropped 并在 HandlerError
-	// 上携带幅值（与上方被取消路径的记账对齐），丢弃指标才能呈现
-	// 这条最大的丢失路径。
-	h.dropped.Add(int64(len(batch)))
+	// 重试耗尽：整批不可挽回地丢失——经 NoteDrop 计入 Dropped 并在
+	// HandlerError 上携带幅值（与上方被取消路径的记账对齐），丢弃
+	// 指标才能呈现这条最大的丢失路径。
 	err := fmt.Errorf("database: batch of %d records lost after %d failed attempts", len(batch), finalFlushRetries)
-	h.errorHandler.Report(&mebsuta.HandlerError{Component: "database", Operation: "batch", Err: err, Dropped: h.dropped.Load(), Records: len(batch)})
+	h.queue.NoteDrop(int64(len(batch)), &mebsuta.HandlerError{Component: "database", Operation: "batch", Err: err, Records: len(batch)})
 	return err
 }
 
@@ -527,14 +486,10 @@ func (h *Handler) applyRecordLimit(entry *dbLogEntry) {
 	entry.Fields = truncatedFieldsJSON
 	entry.Message = textutil.TruncateUTF8(entry.Message, maxBytes-len(entry.Fields))
 	h.errCount.Add(1)
-	h.dropped.Add(1)
-	if h.shouldReportDrop() {
-		h.errorHandler.Report(&mebsuta.HandlerError{
-			Component: "database", Operation: "write",
-			Err:     fmt.Errorf("record exceeds MaxRecordBytes (%d bytes): fields replaced with truncation marker, message truncated (total dropped: %d)", maxBytes, h.dropped.Load()),
-			Dropped: h.dropped.Load(),
-		})
-	}
+	h.queue.NoteDrop(1, &mebsuta.HandlerError{
+		Component: "database", Operation: "write",
+		Err: fmt.Errorf("record exceeds MaxRecordBytes (%d bytes): fields replaced with truncation marker, message truncated", maxBytes),
+	})
 }
 
 // SetLevel 运行时热调级别（0.1.0-14）。仅当构造期 Level 传入
@@ -553,13 +508,13 @@ func (h *Handler) SetErrorHandler(fn mebsuta.ErrorHandler) {
 // SelfBuffered 标记 Handler 内置异步缓冲。
 func (*Handler) SelfBuffered() {}
 
-// Dropped 返回本 handler 丢失的记录总数：积压满、
-// Close 后写入，以及超过 MaxRecordBytes 的记录（原始
-// fields 内容被替换为截断标记，因此未截断形态的丢失
-// 也计入此处）。它是 mebsuta.AsyncDropped 在 database 侧的
-// 对应物，此前只计数但不可读。
+// Dropped 返回本 handler 丢失的记录总数：积压满、关闭后写入、flush
+// 批次丢失（重试耗尽/关停取消），以及超过 MaxRecordBytes 的记录
+// （原始 fields 内容被替换为截断标记，因此未截断形态的丢失也计入
+// 此处）。单一事实源是内部 Queue（队列内丢弃 + NoteDrop 的队列外
+// 丢弃同一计数），它是 mebsuta.AsyncDropped 在 database 侧的对应物。
 func (h *Handler) Dropped() int64 {
-	return h.dropped.Load()
+	return h.queue.Dropped()
 }
 
 // SignSkipped 返回因签名失败而未签名落库的记录数——

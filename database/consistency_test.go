@@ -88,12 +88,12 @@ func newConsistencyHandler(t *testing.T, syncRelay bool, scanInterval time.Durat
 		},
 		db:      gdb,
 		table:   "logs",
-		entries: make(chan dbLogEntry, 1000),
 		ctx:     ctx,
 		cancel:  cancel,
 		relayTo: cap.provider(),
 	}
 	h.errorHandler = handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler())
+	h.initQueue(1000)
 	h.wg.Add(1)
 	go h.run(5, 50*time.Millisecond, 5*time.Millisecond)
 	if scanInterval > 0 {

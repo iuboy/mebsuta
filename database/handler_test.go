@@ -91,12 +91,12 @@ func newFailingDBHandler(t *testing.T) (*Handler, func()) {
 		level:        handlerkit.NewLevelGate(slog.LevelDebug),
 		db:           gdb,
 		table:        "logs",
-		entries:      make(chan dbLogEntry, 100),
 		ctx:          ctx,
 		cancel:       cancel,
 		errorHandler: handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler()),
 	}
 	h.errorHandler = handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler())
+	h.initQueue(100)
 	h.wg.Add(1)
 	go h.run(5, 50*time.Millisecond, 1*time.Millisecond)
 
@@ -292,12 +292,12 @@ func TestHandler_AuditLevelPersisted(t *testing.T) {
 		level:        handlerkit.NewLevelGate(slog.LevelError),
 		db:           gdb,
 		table:        "logs",
-		entries:      make(chan dbLogEntry, 1000),
 		ctx:          ctx,
 		cancel:       cancel,
 		errorHandler: handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler()),
 	}
 	h.errorHandler = handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler())
+	h.initQueue(1000)
 	h.wg.Add(1)
 	go h.run(5, 50*time.Millisecond, 5*time.Millisecond)
 
@@ -341,12 +341,12 @@ func TestHandler_LevelFiltering(t *testing.T) {
 		level:        handlerkit.NewLevelGate(slog.LevelWarn),
 		db:           gdb,
 		table:        "logs",
-		entries:      make(chan dbLogEntry, 1000),
 		ctx:          ctx,
 		cancel:       cancel,
 		errorHandler: handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler()),
 	}
 	h.errorHandler = handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler())
+	h.initQueue(1000)
 	h.wg.Add(1)
 	go h.run(5, 50*time.Millisecond, 5*time.Millisecond)
 
@@ -387,12 +387,12 @@ func TestHandler_BufferFullDropsInfoRecord(t *testing.T) {
 		level:        handlerkit.NewLevelGate(slog.LevelDebug),
 		db:           gdb,
 		table:        "logs",
-		entries:      make(chan dbLogEntry, 1), // tiny buffer
 		ctx:          ctx,
 		cancel:       cancel,
 		errorHandler: handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler()),
 	}
-	// 不要启动 run goroutine——channel 会填满。
+	h.initQueue(1) // tiny buffer
+	// 不要启动 run goroutine——队列会填满。
 
 	var (
 		mu      sync.Mutex
@@ -404,12 +404,14 @@ func TestHandler_BufferFullDropsInfoRecord(t *testing.T) {
 		errMsgs = append(errMsgs, he.Err.Error())
 	})
 
-	// 用一条条目填满 channel。
+	// 用一条条目填满队列。
 	r := slog.NewRecord(time.Now(), slog.LevelInfo, "fill", 0)
 	require.NoError(t, h.Handle(context.Background(), r))
 
-	// 第二次写入应丢弃（channel 满，Info 级别走非重试路径）。
-	require.NoError(t, h.Handle(context.Background(), r))
+	// 第二次写入应丢弃并返回 error（队列满，Info 级别非阻塞路径；
+	// 0.1.0-34 起丢弃可见为返回值——0.1.0-26 的统一契约）。
+	require.Error(t, h.Handle(context.Background(), r))
+	require.Equal(t, int64(1), h.Dropped(), "the dropped record must be counted")
 
 	// 等待错误处理器被调用。
 	require.Eventually(t, func() bool {
@@ -421,14 +423,12 @@ func TestHandler_BufferFullDropsInfoRecord(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.True(t,
-		strings.Contains(errMsgs[0], "backlog full"),
-		"error should mention backlog full, got: %s", errMsgs[0])
+		strings.Contains(errMsgs[0], "buffer full"),
+		"error should mention buffer full, got: %s", errMsgs[0])
 
-	// 清理——取 sendMu、关闭 channel、cancel（与 Close() 顺序一致）。
+	// 清理——关闭队列（写锁排除在途发送者）、cancel（与 Close() 顺序一致）。
 	h.closed.Store(true)
-	h.sendMu.Lock()
-	close(h.entries)
-	h.sendMu.Unlock()
+	h.queue.StartClose()
 	cancel()
 	sqlDB, _ := gdb.DB()
 	_ = sqlDB.Close()
@@ -475,14 +475,14 @@ func TestHandler_ErrorRecordRetryPath(t *testing.T) {
 		cfg:          Config{ErrorTimeout: time.Second},
 		db:           gdb,
 		table:        "logs",
-		entries:      make(chan dbLogEntry, 1), // tiny buffer
 		ctx:          ctx,
 		cancel:       cancel,
 		errorHandler: handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler()),
 	}
 	h.errorHandler = handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler())
+	h.initQueue(1) // tiny buffer
 
-	// 不启动 run goroutine，让 channel 保持满。
+	// 不启动 run goroutine，让队列保持满。
 
 	var (
 		mu      sync.Mutex
@@ -494,17 +494,19 @@ func TestHandler_ErrorRecordRetryPath(t *testing.T) {
 		errMsgs = append(errMsgs, he.Err.Error())
 	})
 
-	// 填满 channel。
+	// 填满队列。
 	r := slog.NewRecord(time.Now(), slog.LevelInfo, "fill", 0)
 	require.NoError(t, h.Handle(context.Background(), r))
 
-	// 发送一条 Error 级记录——它应重试约 5 秒后超时。
+	// 发送一条 Error 级记录——它应有界阻塞至 ErrorTimeout（1s）后
+	// 超时丢弃并返回 error。
 	start := time.Now()
 	errRecord := slog.NewRecord(time.Now(), slog.LevelError, "error retry", 0)
-	require.NoError(t, h.Handle(context.Background(), errRecord))
+	require.Error(t, h.Handle(context.Background(), errRecord),
+		"a timeout-dropped Error record is visible as an error")
 	elapsed := time.Since(start)
 
-	// 放弃前应已重试至多 5 秒。
+	// 放弃前应已阻塞至 ErrorTimeout。
 	require.True(t, elapsed >= 1*time.Second,
 		"error record should have retried, elapsed: %v", elapsed)
 
@@ -512,28 +514,28 @@ func TestHandler_ErrorRecordRetryPath(t *testing.T) {
 	defer mu.Unlock()
 	require.True(t, len(errMsgs) > 0, "error handler should be called")
 	require.True(t,
-		strings.Contains(errMsgs[len(errMsgs)-1], "backlog full"),
-		"error should mention backlog full, got: %s", errMsgs[len(errMsgs)-1])
+		strings.Contains(errMsgs[len(errMsgs)-1], "buffer full"),
+		"error should mention buffer full, got: %s", errMsgs[len(errMsgs)-1])
 
 	// 清理
 	h.closed.Store(true)
-	h.sendMu.Lock()
-	close(h.entries)
-	h.sendMu.Unlock()
+	h.queue.StartClose()
 	cancel()
 	sqlDB, _ := gdb.DB()
 	_ = sqlDB.Close()
 }
 
-// TestHandler_HandleAfterClosedReturnsNil 验证 Close 之后调用
-// Handle 返回 nil（无错误）且不阻塞。
-func TestHandler_HandleAfterClosedReturnsNil(t *testing.T) {
+// TestHandler_HandleAfterClosedReturnsError 验证 Close 之后调用
+// Handle 返回非 nil error 且计入 Dropped()——0.1.0-26 的统一契约，
+// 本 handler 在 0.1.0-34（队列迁移）补全（此前静默返回 nil）。
+func TestHandler_HandleAfterClosedReturnsError(t *testing.T) {
 	h, _ := newSQLiteHandler(t)
 	require.NoError(t, h.Close())
 
 	r := slog.NewRecord(time.Now(), slog.LevelError, "after close", 0)
-	require.NoError(t, h.Handle(context.Background(), r),
-		"Handle after close should return nil")
+	require.Error(t, h.Handle(context.Background(), r),
+		"Handle after close must surface the loss as an error")
+	require.Equal(t, int64(1), h.Dropped(), "the post-close record must be counted")
 }
 
 // TestHandler_FlushRetries 通过统计 flush 失败期间错误处理器
@@ -553,11 +555,11 @@ func TestHandler_FlushRetries(t *testing.T) {
 		level:        handlerkit.NewLevelGate(slog.LevelDebug),
 		db:           gdb,
 		table:        "logs",
-		entries:      make(chan dbLogEntry, 100),
 		ctx:          context.Background(),
 		cancel:       func() {},
 		errorHandler: handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler()),
 	}
+	h.initQueue(100)
 	h.SetErrorHandler(func(he *mebsuta.HandlerError) {
 		if strings.Contains(he.Err.Error(), "batch insert failed") {
 			retryCount.Add(1)
@@ -587,31 +589,29 @@ func TestHandler_ErrCountTracksDrops(t *testing.T) {
 		level:        handlerkit.NewLevelGate(slog.LevelDebug),
 		db:           gdb,
 		table:        "logs",
-		entries:      make(chan dbLogEntry, 1),
 		ctx:          ctx,
 		cancel:       cancel,
 		errorHandler: handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler()),
 	}
 	h.errorHandler = handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler())
-	// 无 run goroutine——channel 立即填满。
+	h.initQueue(1)
+	// 无 run goroutine——队列立即填满。
 
 	// 填满缓冲。
 	r := slog.NewRecord(time.Now(), slog.LevelInfo, "fill", 0)
 	require.NoError(t, h.Handle(context.Background(), r))
 
-	// 丢弃一条。
-	require.NoError(t, h.Handle(context.Background(), r))
+	// 丢弃一条（返回 error——丢失可见）。
+	require.Error(t, h.Handle(context.Background(), r))
 	require.Equal(t, int64(1), h.errCount.Load(), "errCount should be 1 after one drop")
 
 	// 再丢弃一条。
-	require.NoError(t, h.Handle(context.Background(), r))
+	require.Error(t, h.Handle(context.Background(), r))
 	require.Equal(t, int64(2), h.errCount.Load(), "errCount should be 2 after two drops")
 
 	// 清理
 	h.closed.Store(true)
-	h.sendMu.Lock()
-	close(h.entries)
-	h.sendMu.Unlock()
+	h.queue.StartClose()
 	cancel()
 	sqlDB, _ := gdb.DB()
 	_ = sqlDB.Close()
@@ -649,12 +649,12 @@ func TestHandler_BatchInsertError(t *testing.T) {
 		level:        handlerkit.NewLevelGate(slog.LevelInfo),
 		db:           gdb,
 		table:        "nonexistent_table",
-		entries:      make(chan dbLogEntry, 100),
 		ctx:          ctx,
 		cancel:       cancel,
 		errorHandler: handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler()),
 	}
 	h.errorHandler = handlerkit.NewErrorSlot(eh)
+	h.initQueue(100)
 
 	h.wg.Add(1)
 	go h.run(1, 50*time.Millisecond, 10*time.Millisecond)
@@ -675,9 +675,7 @@ func TestHandler_BatchInsertError(t *testing.T) {
 	require.True(t, strings.Contains(errMsgs[0], "batch"), "error should mention batch, got: %s", errMsgs[0])
 
 	h.closed.Store(true)
-	h.sendMu.Lock()
-	close(h.entries)
-	h.sendMu.Unlock()
+	h.queue.StartClose()
 	h.wg.Wait()
 	cancel()
 	_ = sqlDB.Close()
@@ -758,11 +756,11 @@ func TestHandler_FlushRetryCancelledCountsDrop(t *testing.T) {
 		level:        handlerkit.NewLevelGate(slog.LevelDebug),
 		db:           gdb,
 		table:        "logs",
-		entries:      make(chan dbLogEntry, 10),
 		ctx:          ctx,
 		cancel:       cancel,
 		errorHandler: handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler()),
 	}
+	h.initQueue(10)
 	h.SetErrorHandler(func(*mebsuta.HandlerError) {}) // 保持测试输出干净
 
 	batch := []dbLogEntry{
@@ -775,7 +773,7 @@ func TestHandler_FlushRetryCancelledCountsDrop(t *testing.T) {
 	require.Error(t, err, "a cancelled retry must not report success")
 	require.Contains(t, err.Error(), "2 records lost")
 	require.Contains(t, err.Error(), "shutdown cancelled")
-	require.Equal(t, int64(2), h.dropped.Load(), "cancelled retry must count the batch as dropped")
+	require.Equal(t, int64(2), h.queue.Dropped(), "cancelled retry must count the batch as dropped")
 
 	h.flushMu.Lock()
 	flushErr := h.flushErr
@@ -797,7 +795,7 @@ func TestHandler_RecordLimitTruncatesOversizedRecord(t *testing.T) {
 
 	require.Equal(t, `{"mebsuta_truncated":true}`, string(entry.Fields), "oversized fields must be replaced by the marker")
 	require.LessOrEqual(t, len(entry.Message)+len(entry.Fields), 512, "truncated record must fit the limit")
-	require.Equal(t, int64(1), h.dropped.Load(), "over-limit record must count as dropped")
+	require.Equal(t, int64(1), h.queue.Dropped(), "over-limit record must count as dropped")
 	require.Equal(t, int64(1), h.errCount.Load())
 }
 
@@ -814,7 +812,7 @@ func TestHandler_RecordLimitKeepsSmallRecord(t *testing.T) {
 	require.NotContains(t, string(entry.Fields), "mebsuta_truncated")
 	require.Equal(t, "small", entry.Message)
 	require.Contains(t, string(entry.Fields), `"k":"v"`)
-	require.Equal(t, int64(0), h.dropped.Load())
+	require.Equal(t, int64(0), h.queue.Dropped())
 	require.Equal(t, int64(0), h.errCount.Load())
 }
 
@@ -862,11 +860,13 @@ func TestHandler_RecordLimitReportsRateLimited(t *testing.T) {
 
 	r := slog.NewRecord(time.Now(), slog.LevelInfo, strings.Repeat("m", 500), 0)
 	_ = h.recordToDBEntry(context.Background(), r)
-	require.Equal(t, int64(1), reported.Load(), "first over-limit record must be reported")
+	// 报告异步投递（NoteDrop 经 goroutine），等首次上报落地。
+	require.Eventually(t, func() bool { return reported.Load() == 1 },
+		2*time.Second, 10*time.Millisecond, "first over-limit record must be reported")
 
 	_ = h.recordToDBEntry(context.Background(), r)
 	require.Equal(t, int64(1), reported.Load(), "second report within the window must be rate-limited")
-	require.Equal(t, int64(2), h.dropped.Load(), "every over-limit record must be counted")
+	require.Equal(t, int64(2), h.queue.Dropped(), "every over-limit record must be counted")
 }
 
 // TestHandler_RecordLimitSignedAfterTruncation 验证大小上限与
@@ -907,12 +907,12 @@ func newSQLiteHandler(t *testing.T) (*Handler, *gorm.DB) {
 		level:        handlerkit.NewLevelGate(slog.LevelInfo),
 		db:           gdb,
 		table:        "logs",
-		entries:      make(chan dbLogEntry, 1000),
 		ctx:          ctx,
 		cancel:       cancel,
 		errorHandler: handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler()),
 	}
 	h.errorHandler = handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler())
+	h.initQueue(1000)
 	h.wg.Add(1)
 	go h.run(5, 50*time.Millisecond, 5*time.Millisecond)
 	return h, gdb
@@ -941,7 +941,8 @@ func TestHandler_Close_Idempotent(t *testing.T) {
 	require.NoError(t, h.Close(), "second close should return nil")
 }
 
-// SPEC P0：关闭后写入不 panic。
+// SPEC P0：关闭后写入不 panic，返回 error 并计入 Dropped()
+// （0.1.0-26 统一契约，0.1.0-34 补全）。
 func TestHandler_WriteAfterClose(t *testing.T) {
 	h, _ := newSQLiteHandler(t)
 
@@ -949,10 +950,13 @@ func TestHandler_WriteAfterClose(t *testing.T) {
 
 	r := slog.NewRecord(time.Now(), slog.LevelInfo, "after close", 0)
 	// 不得 panic
-	require.NoError(t, h.Handle(context.Background(), r), "handle after close should return nil")
+	require.Error(t, h.Handle(context.Background(), r), "handle after close must surface the loss")
+	require.Equal(t, int64(1), h.Dropped(), "the post-close record must be counted")
 }
 
-// SPEC P0：并发 Handle/Close 不得 panic 或竞争。
+// SPEC P0：并发 Handle/Close 不得 panic 或竞争。落在 Close 之后
+// 的 Handle 返回关闭错误并计入 Dropped（0.1.0-26 统一契约）——
+// 两种结果都合法，关键是无 panic、无竞争、无静默 nil。
 func TestHandler_ConcurrentCloseWrite(t *testing.T) {
 	h, _ := newSQLiteHandler(t)
 
@@ -962,7 +966,9 @@ func TestHandler_ConcurrentCloseWrite(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			r := slog.NewRecord(time.Now(), slog.LevelInfo, "concurrent", 0)
-			require.NoError(t, h.Handle(context.Background(), r), "Handle()")
+			err := h.Handle(context.Background(), r)
+			require.True(t, err == nil || strings.Contains(err.Error(), "closed"),
+				"Handle() during close: nil or a closed-error, got: %v", err)
 		}()
 	}
 
@@ -1004,12 +1010,12 @@ func TestHandler_ConcurrentCloseWaitsForDrain(t *testing.T) {
 		level:        handlerkit.NewLevelGate(slog.LevelInfo),
 		db:           gdb,
 		table:        "logs",
-		entries:      make(chan dbLogEntry, 1000),
 		ctx:          ctx,
 		cancel:       cancel,
 		errorHandler: handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler()),
 	}
 	h.errorHandler = handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler())
+	h.initQueue(1000)
 	// 批大小与间隔都超出写入量，因此记录只会在
 	// Close 的排空期间到达数据库。
 	h.wg.Add(1)
@@ -1053,12 +1059,12 @@ func TestHandler_RecordsDeliveredBeforeClose(t *testing.T) {
 		level:        handlerkit.NewLevelGate(slog.LevelInfo),
 		db:           gdb,
 		table:        "logs",
-		entries:      make(chan dbLogEntry, 1000),
 		ctx:          ctx,
 		cancel:       cancel,
 		errorHandler: handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler()),
 	}
 	h.errorHandler = handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler())
+	h.initQueue(1000)
 	h.wg.Add(1)
 	go h.run(5, 50*time.Millisecond, 5*time.Millisecond)
 
@@ -1092,12 +1098,12 @@ func TestHandler_BatchWrite(t *testing.T) {
 		level:        handlerkit.NewLevelGate(slog.LevelInfo),
 		db:           gdb,
 		table:        "logs",
-		entries:      make(chan dbLogEntry, 1000),
 		ctx:          ctx,
 		cancel:       cancel,
 		errorHandler: handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler()),
 	}
 	h.errorHandler = handlerkit.NewErrorSlot(mebsuta.DefaultErrorHandler())
+	h.initQueue(1000)
 	batchSize := 5
 	h.wg.Add(1)
 	go h.run(batchSize, 10*time.Second, 5*time.Millisecond) // 长间隔，依赖批大小
@@ -1209,5 +1215,5 @@ func TestFlush_RetriesExhaustedCountsDropped(t *testing.T) {
 	r := slog.NewRecord(time.Now(), slog.LevelInfo, "lost", 0)
 	require.NoError(t, h.Handle(context.Background(), r))
 	cleanup()
-	require.NotZero(t, h.dropped.Load(), "retry-exhausted batch must count as dropped")
+	require.NotZero(t, h.queue.Dropped(), "retry-exhausted batch must count as dropped")
 }

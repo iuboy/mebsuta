@@ -12,6 +12,33 @@
 版本号已被占用即视为重复：rev 向后延续至下一个未占用值，已发布版本号永不
 重用或覆盖。
 
+## [0.1.0-34] - 2026-11-24
+
+### Changed — 架构 C2 第三站:database 迁移(阶段 7 第三项续)
+
+- **database 迁移**:`entries` channel/`sendMu`/`dropped`/`dropGate`
+  四字段与 `sendEntry` 手写的双检+有界阻塞骨架删除，发送语义由
+  `handlerkit.Queue` 内化；`run` 从 `queue.Channel()` 消费，`Close`
+  的 `sendMu` 拆锁改为 `queue.StartClose()`（排空顺序——scanStop →
+  wg.Wait → cancel → flushErr → sqlDB.Close——不变）。
+- flush 的两条批次丢失路径（关停取消重试、重试耗尽）与
+  `applyRecordLimit` 超限路径改走 `NoteDrop`：丢弃计数归一到
+  `Dropped()`（单一事实源 = Queue），报告限频（每秒至多一次）且
+  异步投递。签名跳过的限流沿用队列的 gate（`shouldReportDrop`
+  委托），行为节奏不变。
+- 测试手拼点经 `initQueue(capacity)` 装配（ctx/errorHandler 缺省
+  时回退 Background/无收件人槽位）。
+
+### 破坏性变更
+
+- **关闭后写入返回 error**（0.1.0-26 统一契约的补全）：此前
+  `Handle` 在 Close 后静默返回 nil，损失不可见；现在计入
+  `Dropped()` 并返回 error。积压满的丢弃同样从 nil 变为返回
+  error。SPEC 的 Database 契约已同步。
+- 丢弃报告文本从 "backlog full: …" 变为队列统一文案
+  "buffer full, …"；批次丢失报告的 `HandlerError.Dropped` 由
+  NoteDrop 统一填充。
+
 ## [0.1.0-33] - 2026-11-24
 
 ### Changed — 架构 C2 第二站:mbta 迁移(阶段 7 第三项续)

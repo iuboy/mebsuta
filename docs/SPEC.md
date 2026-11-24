@@ -265,6 +265,8 @@ Database handler 必须：
 - 包含特殊字符的表名必须被 `Validate()` 拒绝
 - `Close()` 后，所有在 `Close()` 前提交的记录必须存在于数据库（前提：数据库可达。若数据库不可达且 flush 重试耗尽，记录通过 ErrorHandler 报告丢失）
 - `Close()` 后，第二次 `Close()` 返回 nil
+- `Close()` 后，`Handle()` 返回 error 且计入 `Dropped()`（不 panic）——0.1.0-26 起统一契约，database 侧 0.1.0-34（队列迁移）补全
+- 积压满的丢弃与 flush 批次丢失都计入 `Dropped()`；丢弃报告限频（每秒至多一次）
 
 ### OTel 对齐 schema 契约（0.1.0-5 起）
 
