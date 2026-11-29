@@ -2,7 +2,9 @@ package mebsuta_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -62,11 +64,15 @@ func ExampleNewSamplingHandler() {
 func Example_auditLevel() {
 	handler, _ := mebsuta.NewStdoutHandler(mebsuta.StdoutConfig{Level: slog.LevelInfo})
 	logger := slog.New(handler)
+	prev := slog.Default()
 	slog.SetDefault(logger)
+	defer func() { _ = handler.Close(); slog.SetDefault(prev) }()
 
-	// Use audit package: audit.AuditEvent(audit.EventLogin, "user login", ...)
-	// This example uses slog.Log directly with the audit level.
-	logger.Log(context.Background(), slog.LevelError+4, "user login",
+	// 审计级别是导出常量 mebsuta.LevelAudit(= slog.LevelError+4)——不要
+	// 在调用点硬编码偏移:常量是 JSON/OTel/syslog/database 两侧级别名与
+	// 严重级映射的唯一来源。常规审计请用 audit 包(audit.AuditEvent),
+	// 直接 slog.Log 仅在需要自定义审计字段布局时使用。
+	logger.Log(context.Background(), mebsuta.LevelAudit, "user login",
 		"event_type", "login",
 		"actor", "user:42",
 		"success", true,
@@ -87,17 +93,30 @@ func ExampleNew() {
 
 // ExampleNew_fileHandler demonstrates file-based logging with rotation.
 func ExampleNew_fileHandler() {
-	tmpDir := os.TempDir()
+	// 私有临时目录 + 清理:此前写共享临时目录的固定路径且不删除,
+	// 并行运行或重复执行会互相覆盖。
+	dir, err := os.MkdirTemp("", "mebsuta-example-file")
+	if err != nil {
+		panic(err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+
 	compress := true
 	rotateCfg := filerotate.Config{
-		Path:       tmpDir + "/app-example.log",
+		Path:       dir + "/app.log",
 		MaxSizeMB:  1,
 		MaxBackups: 3,
 		Compress:   &compress,
 	}
 
-	fileH, _ := mebsuta.NewFileHandler(rotateCfg, mebsuta.FileConfig{})
-	logger, _ := mebsuta.New(mebsuta.WithHandler(fileH))
+	fileH, err := mebsuta.NewFileHandler(rotateCfg, mebsuta.FileConfig{})
+	if err != nil {
+		panic(err)
+	}
+	logger, err := mebsuta.New(mebsuta.WithHandler(fileH))
+	if err != nil {
+		panic(err)
+	}
 
 	logger.Info("written to file")
 	_ = mebsuta.CloseAll(fileH)
@@ -213,8 +232,14 @@ func ExampleUseContextExtractor() {
 			return nil
 		}),
 	)
+	// godoc 示例一旦带 // Output: 就会被 go test 执行:设置全局默认
+	// logger 的示例必须恢复原值,否则泄漏到同进程的其余测试。
+	prev := slog.Default()
 	slog.SetDefault(logger)
-	defer func() { _ = mebsuta.CloseAll(logger.Handler()) }()
+	defer func() {
+		slog.SetDefault(prev)
+		_ = mebsuta.CloseAll(logger.Handler())
+	}()
 
 	ctx := context.WithValue(context.Background(), reqID, "req-789")
 	slog.InfoContext(ctx, "request received", "path", "/api")
@@ -239,8 +264,9 @@ func ExampleWithErrorHandler() {
 	if err != nil {
 		panic(err)
 	}
+	prev := slog.Default()
 	slog.SetDefault(logger)
-	defer func() { _ = mebsuta.CloseAll(logger.Handler()) }()
+	defer func() { _ = mebsuta.CloseAll(logger.Handler()); slog.SetDefault(prev) }()
 
 	slog.Info("normal log", "status", "ok")
 }
@@ -274,7 +300,9 @@ func ExampleInit() {
 func Example_auditEventTypes() {
 	handler, _ := mebsuta.NewStdoutHandler(mebsuta.StdoutConfig{Level: slog.LevelInfo})
 	logger := slog.New(handler)
+	prev := slog.Default()
 	slog.SetDefault(logger)
+	defer func() { _ = handler.Close(); slog.SetDefault(prev) }()
 
 	audit.AuditEvent(audit.EventLogin, "user login",
 		"actor", "user:42", "success", true)
@@ -324,4 +352,48 @@ func Example_filerotateAdvancedConfig() {
 	defer func() { _ = mebsuta.CloseAll(logger.Handler()) }()
 
 	slog.Debug("debug message written to file")
+}
+
+// Example_auditLevel_verified 是 Example_auditLevel 的可执行形态:带
+// // Output: 的 godoc 示例才会被 go test 运行并比对输出——此前 19 个
+// 示例只有 1 个真正执行,其余只编译。审计契约字段的顶层提升、
+// AUDIT 级别名与 AddSource 默认关闭在此得到端到端验证。只用公开 API:
+// NewStdoutHandler 写 os.Stdout,这里临时把它重定向到管道。
+func Example_auditLevel_verified() {
+	// 保存真正的标准输出:godoc 比对的是 fmt.Println 写到它的内容。
+	real := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+	h, err := mebsuta.NewStdoutHandler(mebsuta.StdoutConfig{Level: slog.LevelInfo})
+	if err != nil {
+		panic(err)
+	}
+	os.Stdout = real
+
+	logger := slog.New(h)
+	logger.Log(context.Background(), mebsuta.LevelAudit, "user login",
+		"event_type", "login",
+		"actor", "user:42",
+		"success", true,
+		"ip", "127.0.0.1",
+	)
+	_ = h.Close()
+	_ = w.Close()
+	out, _ := io.ReadAll(r)
+
+	// 时间戳随运行变化:只输出契约字段的稳定性子集。
+	var v map[string]any
+	if err := json.Unmarshal(out, &v); err != nil {
+		panic(err)
+	}
+	fmt.Println("level:", v["level"])
+	fmt.Println("event_type:", v["event_type"], "actor:", v["actor"], "success:", v["success"])
+	fmt.Println("ip stays nested:", v["attributes"].(map[string]any)["ip"])
+	_, hasSource := v["source"]
+	fmt.Println("source present by default:", hasSource)
+	// Output:
+	// level: AUDIT
+	// event_type: login actor: user:42 success: true
+	// ip stays nested: 127.0.0.1
+	// source present by default: false
 }

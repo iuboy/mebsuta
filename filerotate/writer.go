@@ -58,6 +58,12 @@ type Writer struct {
 	// ~4.3ms/条,文件突破 MaxSizeMB 后不再受控);冷却窗是 1s,期间写路径
 	// 退化为继续写当前文件——有界降级,窗口过后每次 Write 至多重试一次。
 	rotateFailAt time.Time
+	// dispatchWg 跟踪 Write 路径在飞的异步错误派发 goroutine。Close 在
+	// 锁外等待它们：0.1.0-40 把轮转/写错误改异步派发后，回调不再被
+	// Close 等待——"写失败 → defer CloseAll → 进程退出"的常见关停形态
+	// 下最后一批错误报告存在丢失窗口（0.1.0-41 补齐）。回调在独立
+	// goroutine 运行，Close 等待时不持 w.mu，重入 Write 安全。
+	dispatchWg sync.WaitGroup
 	// writeFailed 统计写入失败次数（B1）：同步链路上 slog 会丢弃
 	// Handle 的返回错误，磁盘满/IO 错误必须在此可见。FileHandler
 	// 经 Dropped() 转发，MetricsHandler 的丢弃探针得以覆盖。
@@ -238,6 +244,11 @@ func (w *Writer) Close() error {
 	}
 	w.mu.Unlock()
 
+	// 等待 Write 路径仍在飞的异步派发（0.1.0-41）：契约是"Close 返回
+	// 时，此前的内部错误已送达 OnError"——否则 defer CloseAll 后立即
+	// 退出的进程会丢掉最后一批报告。不持 w.mu：回调可能重入 Writer。
+	w.dispatchWg.Wait()
+
 	// M4 契约：在 w.mu 之外上报待处理的轮转错误。Write
 	// 路径已遵守；在锁内上报会让任何重入 Writer 的 OnError
 	// 回调死锁（例如通过同一个 writer
@@ -393,7 +404,9 @@ func (w *Writer) dispatchRotateErrors() {
 	if len(errs) == 0 {
 		return
 	}
+	w.dispatchWg.Add(1)
 	go func() {
+		defer w.dispatchWg.Done()
 		onError := w.loadOnError()
 		for _, e := range errs {
 			reportError(onError, e)

@@ -2,6 +2,7 @@ package prombridge
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -190,3 +191,43 @@ func TestBridge_PrunesVanishedSeries(t *testing.T) {
 type errorGatherer struct{ err error }
 
 func (g errorGatherer) Gather() ([]*dto.MetricFamily, error) { return nil, g.err }
+
+// TestBridge_NonFiniteCounterValues（0.1.0-41）:Prometheus counter 可以
+// 被加成 NaN/Inf。delta = v - last 对 NaN 是 NaN、对 Inf 是 NaN(Inf-Inf),
+// "v < last" 对二者都为 false——非有限增量此前原样进入 OTel 指标流。
+// 下游按数值处理的消费方(告警、速率计算)会被一个 NaN 污染。非有限的
+// 增量必须被跳过而不是发出。
+func TestBridge_NonFiniteCounterValues(t *testing.T) {
+	r := mebsutatest.NewOTLPReceiver()
+	defer r.Close()
+	no := false
+	tel, err := telemetry.Start(context.Background(), telemetry.Config{
+		ServiceName: "prombridge-nan", Endpoint: r.URL(), Signals: telemetry.Metrics, SetGlobal: &no,
+	})
+	require.NoError(t, err)
+	defer tel.Shutdown(context.Background())
+
+	reg := prometheus.NewRegistry()
+	reqs := prometheus.NewCounter(prometheus.CounterOpts{Name: "nan_requests_total"})
+	reg.MustRegister(reqs)
+
+	b, err := Start(context.Background(), tel.MeterProvider(), reg, WithInterval(time.Hour))
+	require.NoError(t, err)
+	defer b.Close()
+
+	reqs.Add(2)
+	b.pollOnce(context.Background())
+	reqs.Add(math.NaN()) // Prometheus 允许:counter 变成 NaN
+	b.pollOnce(context.Background())
+	reqs.Add(math.Inf(1)) // 再变成 +Inf:Inf - NaN
+	b.pollOnce(context.Background())
+
+	require.NoError(t, tel.Shutdown(context.Background()))
+	for _, m := range r.MetricFamilies() {
+		require.NotNil(t, m.GetSum())
+		for _, dp := range m.GetSum().GetDataPoints() {
+			require.False(t, math.IsNaN(dp.GetAsDouble()), "NaN must not be emitted to the OTel metric stream")
+			require.False(t, math.IsInf(dp.GetAsDouble(), 0), "Inf must not be emitted to the OTel metric stream")
+		}
+	}
+}

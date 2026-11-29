@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -332,4 +333,61 @@ func TestNew_UseFileOrderFailureClosesEarlierFile(t *testing.T) {
 		UseFile(filerotate.Config{Path: "relative-not-allowed.log"}, FileConfig{}), // 非绝对路径:Validate 拒绝
 	)
 	require.Error(t, err)
+}
+
+// TestJSONHandler_BudgetTrimsCompositeValueKeepsNeighbours（0.1.0-41
+// 回归）：值级预裁剪此前只处理字符串，超限的复合值（切片/map）直接
+// 落到"attributes 整体替换"的全量兜底——无关的小属性被连坐丢弃
+// （一条大数组曾让 user/id/ok 全部消失，实验复现）。
+func TestJSONHandler_BudgetTrimsCompositeValueKeepsNeighbours(t *testing.T) {
+	var buf bytes.Buffer
+	h := newContractJSONHandlerBudget(&buf, nil, 1024, false)
+	r := slog.NewRecord(time.Now(), slog.LevelWarn, "mixed", 0)
+	r.AddAttrs(
+		slog.Any("nums", make([]int, 3000)),
+		slog.String("user", "alice"),
+		slog.Int("id", 42),
+		slog.Bool("ok", true),
+	)
+	require.NoError(t, h.Handle(context.Background(), r))
+
+	line := strings.TrimSpace(buf.String())
+	require.LessOrEqual(t, len(line), 1024, "line must fit the budget")
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(line), &parsed), "output must be valid JSON")
+	attrs := parsed["attributes"].(map[string]any)
+	require.Equal(t, "alice", attrs["user"], "neighbouring small attributes must survive")
+	require.Equal(t, float64(42), attrs["id"])
+	require.Equal(t, true, attrs["ok"])
+	require.Equal(t, true, attrs["_truncated"], "marker set")
+	nums, ok := attrs["nums"].(string)
+	require.True(t, ok, "oversized composite is reduced to text evidence, got %T", attrs["nums"])
+	require.LessOrEqual(t, len(nums), 1024/2, "composite evidence is trimmed to half the budget")
+	require.True(t, strings.HasSuffix(nums, "..."), "composite evidence carries the cut marker")
+}
+
+// TestBudgetValues_SmallCompositeUntouched:复合值在预算内时零干预——
+// 值类型与内容原样保留。
+func TestBudgetValues_SmallCompositeUntouched(t *testing.T) {
+	attrs := map[string]any{
+		"nums": []int{1, 2, 3},
+		"m":    map[string]any{"k": "v"},
+		"s":    "short",
+	}
+	require.False(t, budgetAttrStrings(attrs, 4096))
+	require.Equal(t, []int{1, 2, 3}, attrs["nums"], "in-budget composite must keep its type")
+	require.Equal(t, map[string]any{"k": "v"}, attrs["m"])
+	require.NotContains(t, attrs, "_truncated")
+}
+
+// TestBudgetValues_UnencodableLeftForFallback:不可编码的值（chan/嵌套
+// NaN）不在此处裁剪——它们的失败由编码失败的降级路径处理，裁剪器
+// 不越权吞掉错误。
+func TestBudgetValues_UnencodableLeftForFallback(t *testing.T) {
+	attrs := map[string]any{
+		"ch": make(chan int),
+		"m":  map[string]any{"x": math.NaN()},
+	}
+	require.False(t, budgetAttrStrings(attrs, 128))
+	require.IsType(t, make(chan int), attrs["ch"], "unencodable value must be left untouched")
 }

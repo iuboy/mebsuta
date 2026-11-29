@@ -12,6 +12,73 @@
 版本号已被占用即视为重复：rev 向后延续至下一个未占用值，已发布版本号永不
 重用或覆盖。
 
+## [0.1.0-41] - 2026-11-29
+
+### Fixed — 回归检查与未覆盖面补查
+
+对 0.1.0-40 做回归：审查期 17 个探针全部重跑，原缺陷均已消失；3 个
+原先致命的场景（重入 ErrorHandler 死锁、写失败死锁、用户回调 panic）
+进程均存活。回归同时抓出修复自身引入的 3 个缺陷，并补查了上一轮
+未覆盖的部分。
+
+- **回归·复合值被连坐裁剪**：值级预裁剪只处理字符串，超限的复合值
+  （切片/map）直接落到"attributes 整体替换"的全量兜底——一条大数组
+  让 user/id/ok 等无关的小属性全部消失（实验复现，syslog 与根包
+  JSON 两处）。新增 `attrutil.BudgetValues` 共享实现：复合值经 JSON
+  文本同规则裁剪，邻居保留；两处编码器委托同一实现。
+- **回归·Close 不等异步错误派发**：0.1.0-40 把写路径错误改异步派发
+  后，Close 不等待在飞的回调——"写失败 → defer CloseAll → 进程退出"
+  的常见关停形态下最后一批错误报告存在丢失窗口。新增 `dispatchWg`，
+  Close 在锁外等待派发完成（锁外：回调可能重入 Writer）。
+- **回归·毒丸隔离无总时长上界**：二分隔离对全批皆毒丸的批次需要约
+  2n-1 次插入（默认 100 条 → 199 次），慢速服务端下 Close 可被拖住
+  数十分钟，与 SPEC"Close 有界"相悖。新增 30s 隔离预算，耗尽后剩余
+  片段整体丢弃并如实上报。
+- **回归·预算耗尽的汇总被限频吞掉**：`NoteDrop` 的丢弃限频一视同仁，
+  同一次隔离里的逐条毒丸报告先消费闸门额度，"丢了多少条"的批级汇总
+  被静默吞掉（race 下实测）。批级汇总改为直接上报。
+- **mbta 属性保真**（上一轮标注未验证，本轮端到端确认）：handler 把
+  slog 值以裸 `v.Any()` 交给 mbta-go，而后者的编码器只对 string/int/
+  int64/float64/bool/[]byte 有原生分支——`time.Duration` 变成 "1.5s"、
+  `time.Time` 变成 Go 的时间字符串、map 变成 "map[k:v n:1]"、`[]byte`
+  走 bytes 分支，同一属性在 mbta 与其它 sink 上形态各异。转换规则对齐
+  otlp handler：时长→int64 纳秒、时间→RFC3339Nano、error→消息、
+  `[]byte`→UTF-8 文本、复合值→JSON 文本。
+- **prombridge 非有限 counter 值**：Prometheus 允许 counter 被加成
+  NaN/Inf，`delta = v - last` 对二者是 NaN 且重置判定对二者为 false
+  ——NaN 增量原样进入 OTel 指标流，污染下游的速率计算与告警（端到端
+  实测）。非有限样本跳过并限频上报，不更新 `last`。
+- **`mebsutatest.AttrValue` 空串歧义**：值为空字符串的属性与"键不存在"
+  无法区分（二者都返回 false），测试断言不出空串属性。空串值返回
+  `ok=true`；非字符串值返回 false（此前会继续向后找同名字符串键）。
+  首次补上该助手的测试。
+
+### 测试与示例
+
+- 可执行 godoc 示例从 1 个增至 2 个：新增 `Example_auditLevel_verified`
+  端到端验证审计字段提升与 `AddSource` 默认关闭（此前 19 个示例只有
+  1 个被 go test 真正执行）。
+- `examples_test.go`：文件示例改用私有临时目录并清理（此前写共享临时
+  目录的固定路径且不删除）；4 个设置全局默认 logger 的示例恢复原值；
+  `Example_auditLevel` 改用 `mebsuta.LevelAudit`（此前教用户硬编码
+  `slog.LevelError+4`）。
+- 两个空转测试补实质断言：`TestWriter_ConcurrentWrites` 此前 100 个
+  goroutine 写入后完全不看结果，现断言 100 行全部落盘且无交错；
+  `TestQueue_WorkerLifecycle` 此前 `close(done)` 无人等待，现断言
+  `Wait` 返回时 worker 已排空。
+- 新增回归：复合值裁剪（两处编码器）、Close 等待派发、隔离预算有界、
+  mbta 值保真、prombridge 非有限值、AttrValue 空串。
+- 稳定性实测：`-shuffle=on` 两轮、时序敏感包各重复 25 次，无顺序或
+  时序依赖；默认构建 0 个 Skip。
+
+### 破坏性变更
+
+- **mbta 属性形态**：`time.Duration` 从 "1.5s" 文本变为 int64 纳秒；
+  `time.Time` 从 Go 时间文本变为 RFC3339Nano；map/切片从 `%v` 文本变为
+  JSON 文本；`[]byte` 从 bytes 变为 UTF-8 字符串。按旧形态解析 mbta
+  属性的下游需同步。
+- **prombridge**：非有限的 counter 样本不再发出（此前发出 NaN）。
+
 ## [0.1.0-40] - 2026-11-29
 
 ### Fixed — 全量审查修复（P0 崩溃/丢数据三项 + P1/P2 收口）

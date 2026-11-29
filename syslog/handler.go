@@ -661,15 +661,9 @@ func (h *Handler) formatJSONMessage(entry logEntry, ts time.Time, priority int, 
 // 四个 envelope 键始终保留，返回值恒为合法 JSON。
 func truncateJSONPayload(logData map[string]any, maxBytes int) []byte {
 	if m, ok := logData["attributes"].(map[string]any); ok {
-		trimmed := false
-		limit := maxBytes / 2
-		for k, v := range m {
-			if s, ok := v.(string); ok && len(s) > limit {
-				m[k] = textutil.TruncateUTF8(s, limit)
-				trimmed = true
-			}
-		}
-		if trimmed {
+		// 值级预裁剪委托 attrutil.BudgetValues：字符串与复合值同规则，
+		// 超限值裁剪、邻居保留（0.1.0-41 修复连坐丢弃）。
+		if attrutil.BudgetValues(m, maxBytes/2) {
 			m["_truncated"] = true
 		}
 	}

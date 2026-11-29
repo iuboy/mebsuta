@@ -319,22 +319,14 @@ func (h *contractJSONHandler) fallbackEntry(r slog.Record, level, eventType, act
 	}
 }
 
-// budgetAttrStrings 是 C4 的值级预裁剪：超过预算一半的字符串值截到
-// 一半预算（UTF-8 安全、带 "..." 标记）。一半而非全额——单值即便
-// 压到预算内，与任何其他字段共存时仍会越界；留出一半给其余内容，
-// 常见场景（一条巨型属性 + 若干小属性）得以整体保留。嵌套 map/
-// 结构体等不可测载荷不做值级裁剪——编码后的全量兜底处理它们。
-// 返回是否发生了裁剪，调用方把它并入 _truncated 标记。
+// budgetAttrStrings 是 C4 的值级预裁剪（委托 attrutil.BudgetValues）：
+// 超过预算一半的值截到一半预算，其余属性保留。字符串与复合值
+// （切片/map/结构体，经 JSON 文本）同规则——此前复合值不参与值级
+// 裁剪，超限时直接落到全量兜底、连坐丢弃无关的小属性（0.1.0-41）。
+// 一半而非全额——单值即便压到预算内，与任何其他字段共存时仍会越界；
+// 留出一半给其余内容。不可编码的值原样保留，由编码失败降级处理。
 func budgetAttrStrings(attributes map[string]any, maxBytes int) bool {
-	limit := maxBytes / 2
-	trimmed := false
-	for k, v := range attributes {
-		if s, ok := v.(string); ok && len(s) > limit {
-			attributes[k] = textutil.TruncateUTF8(s, limit)
-			trimmed = true
-		}
-	}
-	return trimmed
+	return attrutil.BudgetValues(attributes, maxBytes/2)
 }
 
 func (h *contractJSONHandler) WithAttrs(attrs []slog.Attr) slog.Handler {

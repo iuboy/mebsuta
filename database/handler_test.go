@@ -1346,3 +1346,55 @@ func TestFlush_PoisonIsolationSalvagesBatch(t *testing.T) {
 	require.Equal(t, int64(1), h.Dropped(), "exactly the poison record is counted as dropped")
 	require.Equal(t, int64(0), h.Truncated())
 }
+
+// TestFlush_IsolationBudgetIsBounded（0.1.0-41 回归）：二分隔离对全批
+// 皆毒丸的批次需要约 2n-1 次插入，慢速服务端下 Close 可被拖住数十
+// 分钟。隔离预算耗尽后剩余片段整体丢弃并如实上报。
+func TestFlush_IsolationBudgetIsBounded(t *testing.T) {
+	h, _ := newSQLiteHandler(t)
+	var mu sync.Mutex
+	var reports []string
+	h.SetErrorHandler(func(he *mebsuta.HandlerError) {
+		mu.Lock()
+		reports = append(reports, he.Err.Error())
+		mu.Unlock()
+	})
+
+	var inserts atomic.Int32
+	prevInsert := insertBatchFn
+	insertBatchFn = func(ctx context.Context, hh *Handler, batch []dbLogEntry) error {
+		inserts.Add(1)
+		select {
+		case <-time.After(20 * time.Millisecond):
+		case <-ctx.Done():
+		}
+		return fmt.Errorf("ERROR: invalid text representation (SQLSTATE 22P02)")
+	}
+	prevBudget := isolateBudget
+	isolateBudget = 200 * time.Millisecond // 测试缩小:保证预算耗尽
+	t.Cleanup(func() { insertBatchFn = prevInsert; isolateBudget = prevBudget })
+
+	const n = 200 // 无界外推:2*200-1=399 次 × 20ms ≈ 8s
+	batch := make([]dbLogEntry, n)
+	for i := range batch {
+		batch[i] = dbLogEntry{ID: fmt.Sprintf("id-%d", i), Time: time.Now(), Level: "INFO", Message: "poison"}
+	}
+
+	start := time.Now()
+	err := h.flush(batch, time.Millisecond)
+	elapsed := time.Since(start)
+
+	require.Error(t, err)
+	// 预算 200ms + 最后一次在途插入的宽限:远小于 8s 的无界外推。
+	require.Less(t, elapsed, 2*time.Second, "isolation must stop at its budget (took %v)", elapsed)
+	require.Less(t, inserts.Load(), int32(399), "isolation must not run to completion once the budget is spent")
+	require.Equal(t, int64(n), h.Dropped(), "every record is accounted as dropped (poison or budget remainder)")
+
+	// NoteDrop 的上报经异步 goroutine 投递且限频(每秒至多一条)——轮询
+	// 等待"预算耗尽"这条落地,它可能排在毒丸报告之后。
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Contains(strings.Join(reports, "\n"), "isolation budget")
+	}, 3*time.Second, 10*time.Millisecond, "the remainder drop must name its cause; got %d reports: %q", len(reports), reports)
+}

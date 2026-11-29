@@ -4,6 +4,7 @@ package mbta
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -762,7 +763,48 @@ func flattenAttr(out map[string]any, prefix string, attr slog.Attr, depth int, s
 
 // attrValue 将已解析、非组的 slog.Value 转换为其标量
 // Go 值（原先内联在 attrValue 中的叶子转换）。
+// attrValue 将已解析、非组的 slog.Value 转换为 mbta-go 能原生编码的
+// Go 值（0.1.0-41）。mbta-go 的 anyToProtoValue 只对 string/int/int64/
+// float64/bool/[]byte 有原生分支，其余类型一律 fmt.Sprintf("%v")——
+// 此前的裸 v.Any() 让 time.Duration 变成 "1.5s"、time.Time 变成
+// "2026-01-02 03:04:05 +0000 UTC"、map 变成 "map[k:v n:1]"，error 以
+// 其结构体形态字符串化；[]uint8 走 bytes 分支，与 JSON/database/otlp
+// 路径的字符串形态不一致（端到端实测）。转换规则与 otlp handler 的
+// toOTelValue 对齐：
+//   - time → RFC3339Nano 文本；duration → int64 纳秒
+//   - error → 其 Error() 文本；[]byte → UTF-8 文本
+//   - 超过 MaxInt64 的 uint64 → 十进制文本（mbta-go 自身也如此回退）
+//   - map/切片等复合值 → JSON 文本（可被下游解析，而非 %v 的 Go 内部表示）
+//     ——mbta-go 的属性值模型没有 map/数组表示。
 func attrValue(v slog.Value) any {
+	switch v.Kind() {
+	case slog.KindTime:
+		return v.Time().Format(time.RFC3339Nano)
+	case slog.KindDuration:
+		return v.Duration().Nanoseconds()
+	case slog.KindAny:
+		a := v.Any()
+		switch x := a.(type) {
+		case nil:
+			return nil
+		case time.Time:
+			return x.Format(time.RFC3339Nano)
+		case time.Duration:
+			return x.Nanoseconds()
+		case error:
+			return x.Error()
+		case []byte:
+			return string(x)
+		case string, bool, int, int64, float64, int32, uint64, uint32:
+			return x // mbta-go 有原生分支
+		}
+		// 复合值（map、切片、结构体）：序列化为 JSON 文本。不可编码
+		// 的值（chan/func/循环引用）回退到 %v，不丢键。
+		if b, err := json.Marshal(a); err == nil {
+			return string(b)
+		}
+		return fmt.Sprintf("%v", a)
+	}
 	return v.Any()
 }
 

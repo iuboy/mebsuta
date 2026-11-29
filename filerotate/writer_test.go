@@ -403,22 +403,31 @@ func TestWriter_RotatedFilePermissions(t *testing.T) {
 // =============================================================================
 
 func TestWriter_ConcurrentWrites(t *testing.T) {
-	w, _ := newTestWriter(t)
-	defer func() { _ = w.Close() }()
+	w, path := newTestWriter(t)
 
 	const goroutines = 100
-	done := make(chan struct{})
+	done := make(chan error, goroutines)
 
 	for i := range goroutines {
 		go func(n int) {
-			_, _ = w.Write([]byte(strings.Repeat("x", 100) + "\n"))
-			done <- struct{}{}
+			_, err := w.Write([]byte(strings.Repeat("x", 100) + "\n"))
+			done <- err
 		}(i)
 	}
 
 	for range goroutines {
-		<-done
+		require.NoError(t, <-done, "concurrent write must not fail")
 	}
+	// 0.1.0-41:此前只等 goroutine 结束、不看结果——"并发写入不丢记录、
+	// 不交错"的 SPEC 判据没有被断言。
+	require.NoError(t, w.Close())
+	w2, err := New(Config{Path: path})
+	require.NoError(t, err)
+	defer func() { _ = w2.Close() }()
+	fi, err := os.Stat(path)
+	require.NoError(t, err)
+	require.Equal(t, int64(goroutines*(100+1)), fi.Size(),
+		"every concurrent write must land: %d lines × 101 bytes, no interleaving", goroutines)
 }
 
 // =============================================================================
@@ -1014,4 +1023,53 @@ func TestCompressResidual_SkipsWhenGzExists(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, fi.ModTime().Equal(old.Truncate(time.Second)) || fi.ModTime().Equal(old),
 		".gz must not be rewritten (mtime preserved, fs precision aside)")
+}
+
+// TestWriter_CloseWaitsForAsyncErrorDispatch（0.1.0-41 回归）：写路径的
+// 错误上报 0.1.0-40 起异步派发。Close 必须等待在飞的派发——否则
+// "写失败 → defer CloseAll → 进程退出"的常见关停形态会丢掉最后一批
+// 报告。以阻塞式 OnError 制造确定的在飞窗口。
+func TestWriter_CloseWaitsForAsyncErrorDispatch(t *testing.T) {
+	skipIfRoot(t)
+	dir := t.TempDir()
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var got atomic.Int32
+	w, err := New(Config{Path: filepath.Join(dir, "a.log"), MaxSizeMB: 1, Compress: boolPtr(false),
+		OnError: func(error) {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release // 卡在回调里,直到测试放行
+			got.Add(1)
+		}})
+	require.NoError(t, err)
+
+	// 制造一次轮转失败(目录不可写):错误经异步派发进入回调。
+	chunk := []byte(strings.Repeat("x", 64<<10))
+	for range 15 {
+		_, err = w.Write(chunk)
+		require.NoError(t, err)
+	}
+	require.NoError(t, os.Chmod(dir, 0500))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+	_, _ = w.Write(chunk)
+	<-entered // 回调已在飞(阻塞在 release 上)
+
+	closed := make(chan error, 1)
+	go func() { closed <- w.Close() }()
+	// Close 必须卡住直到派发完成。
+	select {
+	case <-closed:
+		t.Fatal("Close returned while an error-dispatch callback was still in flight")
+	case <-time.After(150 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not return after the dispatch finished")
+	}
+	require.Equal(t, int32(1), got.Load(), "the in-flight report was delivered before Close returned")
 }

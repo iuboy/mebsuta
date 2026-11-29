@@ -4,7 +4,13 @@
 旧世系（v0.1.0–v0.8.0 及 monorepo 时代）无兼容关系，迁移说明见 CHANGELOG
 末尾的历史记录。
 
-## 当前破坏性变更迁移（v0.1.0-21…40）
+## 当前破坏性变更迁移（v0.1.0-21…41）
+
+### v0.1.0-41：回归检查补查
+- mbta 属性形态对齐其它 sink：`time.Duration` → int64 纳秒、`time.Time`
+  → RFC3339Nano、map/切片 → JSON 文本、`[]byte` → UTF-8 字符串（此前为
+  `%v` 文本/bytes）。按旧形态解析的下游需同步。
+- prombridge：非有限（NaN/Inf）的 counter 样本不再发出。
 
 ### v0.1.0-40：全量审查修复
 - `WithAsync`/`WithSampling`/`WithMetrics`/`WithContextExtractor` 删除（静默降级与 fail-fast 不相容）：手工包装用 `NewAsyncHandler` 等 `New*`；链式组合继续用 `Use*` 顶层选项——装饰器构造错误现在经 `New` 传播。

@@ -309,11 +309,21 @@ func writeProto(w http.ResponseWriter, msg proto.Message) {
 // AttrValue 返回 key 在 OTLP 属性列表中的字符串值，用于对资源属性与
 // 记录属性做断言，免得手写扫描。只呈现字符串值；非字符串属性返回
 // false。
+// AttrValue 返回 key 在 OTLP 属性列表中的字符串值，用于对资源属性与
+// 记录属性做断言，免得手写扫描。ok 报告"键存在且值是字符串"——
+// 空字符串值同样返回 ok=true（0.1.0-41 修复:此前空串与"键不存在"
+// 无法区分,值为空串的属性断言不出来）。非字符串属性返回 false。
 func AttrValue(attrs []*commonpb.KeyValue, key string) (string, bool) {
 	for _, kv := range attrs {
-		if kv.GetKey() == key && kv.Value != nil && kv.Value.GetStringValue() != "" {
+		if kv.GetKey() != key || kv.Value == nil {
+			continue
+		}
+		// 只认字符串值:其它类型(int/bool 等)的 GetStringValue 恒为空串,
+		// 不能与"字符串且为空"混淆。
+		if _, isStr := kv.Value.Value.(*commonpb.AnyValue_StringValue); isStr {
 			return kv.Value.GetStringValue(), true
 		}
+		return "", false
 	}
 	return "", false
 }

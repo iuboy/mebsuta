@@ -20,6 +20,7 @@ package prombridge
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -159,6 +160,15 @@ func (b *Bridge) pollOnce(ctx context.Context) {
 				v := m.GetCounter().GetValue()
 				fp := fingerprint(mf.GetName(), m)
 				seenSeries[fp] = struct{}{}
+				// 非有限的 counter 值跳过（0.1.0-41）:Prometheus 允许 counter
+				// 被加成 NaN/Inf,delta = v - last 对二者是 NaN,"v < last" 又
+				// 对二者为 false——NaN 增量此前原样进入 OTel 指标流,污染
+				// 下游的速率计算与告警(端到端实测)。不更新 last:下一个
+				// 有限值仍与上一个有效值做差。
+				if math.IsNaN(v) || math.IsInf(v, 0) {
+					b.report(fmt.Errorf("prombridge: counter %s has a non-finite value (%v); sample skipped", mf.GetName(), v))
+					continue
+				}
 				b.mu.Lock()
 				delta := v - b.last[fp]
 				if v < b.last[fp] {

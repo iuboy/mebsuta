@@ -36,7 +36,18 @@ const (
 	// 参数——对 PostgreSQL/openGauss 稳妥低于上限，也在 SQLite 默认
 	// 32766 变量限制之内。
 	insertChunkRows = 1000
+
+	// defaultIsolateBudget 限制一次毒丸隔离的总时长。二分隔离对全批
+	// 皆毒丸的批次需要约 2n-1 次插入（默认 100 条 → 199 次），慢速
+	// 服务端下每次逼近 finalFlushTimeout 时 Close 可被拖住数十分钟
+	// ——与 SPEC "Close 有界"相悖（0.1.0-41）。预算耗尽后尚未判定的
+	// 片段整体按丢弃处理并明确上报原因。
+	defaultIsolateBudget = 30 * time.Second
 )
+
+// isolateBudget 是当前生效的隔离预算。var 是为了让安全测试能缩小它；
+// 生产恒为 defaultIsolateBudget，不暴露配置面。
+var isolateBudget = defaultIsolateBudget
 
 // shouldReportDrop 判断当前是否应上报丢弃：每秒至多一次（队列的
 // RateGate）。签名跳过等队列外上报沿用同一限流节奏——计数由各自
@@ -322,7 +333,7 @@ func (h *Handler) flush(batch []dbLogEntry, retryDelay time.Duration) error {
 	}
 	if isDataException(err) {
 		if len(batch) > 1 {
-			return h.isolatePoison(batch, err)
+			return h.isolatePoison(batch, err, time.Now().Add(isolateBudget))
 		}
 		poison := fmt.Errorf("database: poison record dropped (data exception: %s)", sanitizeDBError(err))
 		h.queue.NoteDrop(1, &mebsuta.HandlerError{Component: "database", Operation: "batch", Err: poison, Records: 1})
@@ -392,22 +403,46 @@ func (h *Handler) flushWithRetry(batch []dbLogEntry, retryDelay time.Duration) e
 // Dropped 并限频上报）。递归只沿数据类失败分支下探，深度 O(log n)；
 // 基础设施类失败不隔离、不重试，整段按丢弃处理——隔离路径绝不放大
 // 故障，也绝不在故障期间无限放大插入次数。
-func (h *Handler) isolatePoison(batch []dbLogEntry, cause error) error {
+func (h *Handler) isolatePoison(batch []dbLogEntry, cause error, deadline time.Time) error {
 	if len(batch) == 1 {
 		err := fmt.Errorf("database: poison record dropped (data exception: %s)", sanitizeDBError(cause))
 		h.queue.NoteDrop(1, &mebsuta.HandlerError{Component: "database", Operation: "batch", Err: err, Records: 1})
 		return err
 	}
+	// 隔离预算耗尽：不再下探，整段按丢弃处理（有界优先于完整隔离）。
+	if !time.Now().Before(deadline) {
+		return h.dropIsolationRemainder(batch, cause)
+	}
 	mid := len(batch) / 2
-	errA := h.isolateHalf(batch[:mid], cause)
-	errB := h.isolateHalf(batch[mid:], cause)
+	errA := h.isolateHalf(batch[:mid], cause, deadline)
+	errB := h.isolateHalf(batch[mid:], cause, deadline)
 	return errors.Join(errA, errB)
+}
+
+// dropIsolationRemainder 把隔离预算耗尽后尚未判定的片段整体丢弃并
+// 记账——这些记录可能含好记录，错误文本如实说明。
+func (h *Handler) dropIsolationRemainder(batch []dbLogEntry, cause error) error {
+	err := fmt.Errorf("database: %d records dropped: poison isolation budget (%v) exhausted (data exception: %s)",
+		len(batch), isolateBudget, sanitizeDBError(cause))
+	// 记账走 NoteDrop,但上报不经丢弃限频:预算耗尽是一次隔离至多一条
+	// 的批级汇总事件,而同一次隔离里的逐条毒丸报告会先消费闸门额度——
+	// 限频之下这条"丢了多少条好记录"的汇总曾被静默吞掉（race 下
+	// 实测）。批级失败直接上报,与 flush 重试失败的上报口径一致。
+	h.queue.NoteDrop(int64(len(batch)), nil)
+	h.errorHandler.Report(&mebsuta.HandlerError{Component: "database", Operation: "batch", Err: err, Records: len(batch)})
+	return err
 }
 
 // isolateHalf 尝试提交半批：成功即 relay 返回 nil；数据类失败继续
 // 下分；其余失败整段按丢弃处理。
-func (h *Handler) isolateHalf(batch []dbLogEntry, cause error) error {
-	ctx, cancel := context.WithTimeout(h.ctx, finalFlushTimeout)
+func (h *Handler) isolateHalf(batch []dbLogEntry, cause error, deadline time.Time) error {
+	// 单次插入的超时取 finalFlushTimeout 与剩余隔离预算的较小者：
+	// 隔离不会超出预算一个完整的插入超时。
+	timeout := time.Until(deadline)
+	if timeout > finalFlushTimeout {
+		timeout = finalFlushTimeout
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, timeout)
 	dbErr := insertBatchFn(ctx, h, batch)
 	cancel()
 	if dbErr == nil {
@@ -415,7 +450,7 @@ func (h *Handler) isolateHalf(batch []dbLogEntry, cause error) error {
 		return nil
 	}
 	if isDataException(dbErr) {
-		return h.isolatePoison(batch, dbErr)
+		return h.isolatePoison(batch, dbErr, deadline)
 	}
 	err := fmt.Errorf("database: %d records lost during poison isolation (infra failure: %s)", len(batch), sanitizeDBError(dbErr))
 	h.queue.NoteDrop(int64(len(batch)), &mebsuta.HandlerError{Component: "database", Operation: "batch", Err: err, Records: len(batch)})

@@ -1351,3 +1351,25 @@ func TestEscapeSDValue_UnicodeLineBreaks(t *testing.T) {
 	require.NotContains(t, out, "\x7f")
 	require.Equal(t, "a b c d e ", out, "every unsafe rune becomes a single space")
 }
+
+// TestTruncateJSONPayload_TrimCompositeKeepsNeighbours（0.1.0-41 回归）：
+// 超限复合值被裁剪，邻居小属性保留——此前复合值直接触发 attributes
+// 整体替换，无关属性被连坐丢弃。
+func TestTruncateJSONPayload_TrimCompositeKeepsNeighbours(t *testing.T) {
+	logData := map[string]any{
+		"time": "t", "level": "WARN", "message": "mixed",
+		"attributes": map[string]any{
+			"nums": make([]int, 3000), "user": "alice", "id": 42, "ok": true,
+		},
+	}
+	got := truncateJSONPayload(logData, maxMsgSize)
+	require.LessOrEqual(t, len(got), maxMsgSize)
+	var v map[string]any
+	require.NoError(t, json.Unmarshal(got, &v), "output must be valid JSON")
+	attrs := v["attributes"].(map[string]any)
+	require.Equal(t, "alice", attrs["user"], "neighbouring small attributes must survive")
+	require.Equal(t, float64(42), attrs["id"])
+	require.Equal(t, true, attrs["ok"])
+	require.Equal(t, true, attrs["_truncated"])
+	require.IsType(t, "", attrs["nums"], "oversized composite becomes text evidence")
+}

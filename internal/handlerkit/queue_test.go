@@ -83,15 +83,29 @@ func TestQueue_ClosedRejects(t *testing.T) {
 func TestQueue_WorkerLifecycle(t *testing.T) {
 	q, _ := newTestQueue(t, 8)
 	q.AddWorker(1)
-	done := make(chan struct{})
+	processed := make(chan int, 8)
 	go func() {
 		defer q.WorkerDone()
+		n := 0
 		for range q.Channel() {
+			n++
 		}
+		processed <- n
 	}()
+	// 入队 3 条再关闭:Wait 返回时 worker 必须已排空并退出。
+	for i := 0; i < 3; i++ {
+		require.NoError(t, q.Send(0, false, "Info"))
+	}
 	q.StartClose()
 	q.Wait()
-	close(done)
+	// 0.1.0-41:此前 close(done) 无人等待——Wait 立即返回也能通过,
+	// "Wait 等到 worker 退出"没有被断言。
+	select {
+	case n := <-processed:
+		require.Equal(t, 3, n, "worker must drain every buffered item before Wait returns")
+	default:
+		t.Fatal("Wait returned before the worker finished draining")
+	}
 }
 
 // TestQueue_ErrorHandlerReceivesReport:丢弃上报经 ErrorSlot(锁外)

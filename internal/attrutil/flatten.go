@@ -3,6 +3,7 @@
 package attrutil
 
 import (
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"math"
@@ -219,4 +220,41 @@ func PromoteAuditFields(m map[string]any, auditBand bool) (eventType, actor stri
 // 这是 rune 边界回退逻辑曾经的第三份副本。
 func truncateToValidUTF8(s string, maxLen int) string {
 	return textutil.CutToRuneBoundary(s, maxLen)
+}
+
+// BudgetValues 是编码层大小预算（C4）的值级预裁剪：把编码后超过
+// limit 字节的属性值裁到 limit 内，其余属性原样保留。
+//
+// 字符串按 UTF-8 安全截断（带 "..." 标记）。复合值（切片、map、结构体）
+// 先序列化为 JSON 文本再同规则截断——此前只裁字符串，超限的复合值
+// 直接落到"attributes 整体替换"的全量兜底，无关的小属性被连坐丢弃
+// （0.1.0-41：一条大数组曾让 user/id/ok 等邻居全部消失，实验复现）。
+// 复合值截断后的文本不再是合法 JSON 值——它是字符串形态的证据片段，
+// 消费方不应解析它，只应据此判断该属性被裁剪。
+//
+// 不可编码的值（chan/func/循环引用/嵌套 NaN）原样保留——它们的失败
+// 由调用方的编码失败降级处理，这里不越权。
+//
+// 返回是否有值被裁剪，调用方把它并入 _truncated 标记。
+func BudgetValues(attributes map[string]any, limit int) bool {
+	if limit <= 0 {
+		return false
+	}
+	trimmed := false
+	for k, v := range attributes {
+		if s, ok := v.(string); ok {
+			if len(s) > limit {
+				attributes[k] = textutil.TruncateUTF8(s, limit)
+				trimmed = true
+			}
+			continue
+		}
+		b, err := json.Marshal(v)
+		if err != nil || len(b) <= limit {
+			continue
+		}
+		attributes[k] = textutil.TruncateUTF8(string(b), limit)
+		trimmed = true
+	}
+	return trimmed
 }
