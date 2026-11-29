@@ -100,5 +100,17 @@ jobs:
         run: |
           TAG="$TAG_NAME"
           # Release 说明取 CHANGELOG 对应小节(定版内容,而非占位文本)。
-          NOTES=$(awk -v ver="## [$TAG" 'index($0, ver) == 1 {flag=1} flag && /^## \[/ && index($0, ver) != 1 {exit} flag {print}' CHANGELOG.md)
+          # 本世系的标题形如 "## [0.1.0-42]"(无 v 前缀)——此前直接用
+          # $TAG(v0.1.0-42)匹配,awk 取出空串,GitHub Release 说明曾为
+          # 空(0.1.0-43 修复)。先剥前缀取版本号,再兼容旧世系的
+          # v 前缀标题;两者皆取不到则显式失败,不发空说明的 Release。
+          VER="$(echo "$TAG" | sed -E 's/^(go\/)?v//')"
+          NOTES=$(awk -v ver="## [$VER" 'index($0, ver) == 1 {flag=1} flag && /^## \[/ && index($0, ver) != 1 {exit} flag {print}' CHANGELOG.md)
+          if [ -z "$NOTES" ]; then
+            NOTES=$(awk -v ver="## [$TAG" 'index($0, ver) == 1 {flag=1} flag && /^## \[/ && index($0, ver) != 1 {exit} flag {print}' CHANGELOG.md)
+          fi
+          if [ -z "$NOTES" ]; then
+            echo "::error::no CHANGELOG section found for $TAG (looked for '## [$VER]' and '## [$TAG]') — 定版 CHANGELOG 后再打标签" >&2
+            exit 1
+          fi
           gh release create "$TAG" --title "$TAG" --notes "$NOTES"

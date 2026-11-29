@@ -3,8 +3,8 @@ package syslog
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"strings"
@@ -670,53 +670,27 @@ func TestHandler_Flush_Closing(t *testing.T) {
 // =============================================================================
 
 func TestHandler_SetErrorHandler(t *testing.T) {
-	listener, err := listenTCP()
-	require.NoError(t, err, "listen")
-
-	// 服务端循环"接受即 RST"直到 listener 关闭（0.1.0-42）。此前只接受
-	// 一次，且靠 close(ready) "消除竞争"——但 close(ready) 只保证
-	// goroutine 已启动，不保证它已阻塞在 Accept，更挡不住 RST 在初始
-	// 拨号期间到达：初始拨号会间歇性失败。循环接受让 dialOrFail 的
-	// 每次重试都有连接可撞。
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			if tc, ok := conn.(*net.TCPConn); ok {
-				_ = tc.SetLinger(0)
-			}
-			_ = conn.Close()
-		}
-	}()
+	addr, stop := holdServer(t)
+	h := mustNewHandler(t, Config{Network: "tcp", Address: addr, Tag: "test"})
+	defer func() { _ = h.Close() }()
 
 	var mu sync.Mutex
 	var gotErr string
-
-	// 0.1.0-42：此前初始拨号失败时 t.Logf + return——测试显示 PASS
-	// 但什么都没验证。改为 dialOrFail（带重试，耗尽即失败）；服务端
-	// 在构造阶段循环接受并 RST，重试拨号才有连接可撞。
-	h := dialOrFail(t, Config{
-		Network:    "tcp",
-		Address:    listener.Addr().String(),
-		Tag:        "test",
-		RetryDelay: 50 * time.Millisecond,
-	})
-	defer func() { _ = h.Close() }()
-
 	h.SetErrorHandler(func(he *mebsuta.HandlerError) {
 		mu.Lock()
 		gotErr = he.Err.Error()
 		mu.Unlock()
 	})
 
-	// 关闭 listener，让重连尝试也失败。
-	_ = listener.Close()
+	// 确定性失败制造（0.1.0-43）：显式断开连接并关闭 listener——
+	// 下一次写入时 isConnected 为假，reconnect 对已关闭 listener 被
+	// 拒，reconnect 上报与丢弃上报都到达自定义错误处理器。不再
+	// 依赖"接受即 RST"与写入竞速（该夹具无负载 1/250、CPU 压力
+	// 2/800 间歇失败，0.1.0-43 复测确认）。
+	h.disconnect()
+	stop()
 
-	// 写入记录；收到 RST 后写立即失败，
-	// 对已关闭 listener 的重连也失败，从而触发错误处理器。
-	for i := range 10 {
+	for i := range 5 {
 		r := slog.NewRecord(time.Now(), slog.LevelInfo, fmt.Sprintf("error-%d", i), 0)
 		_ = h.Handle(context.Background(), r)
 	}
@@ -725,7 +699,7 @@ func TestHandler_SetErrorHandler(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		return gotErr != ""
-	}, 5*time.Second, 50*time.Millisecond, "custom error handler should be called")
+	}, 5*time.Second, 20*time.Millisecond, "custom error handler should be called")
 }
 
 // =============================================================================
@@ -737,37 +711,21 @@ func TestHandler_SetErrorHandler(t *testing.T) {
 // TestSafeSend_ErrorHandlerReentrantClose 验证死锁修复：safeSend
 // 过去在持有 sendMu.RLock 时调用 ReportError，重入 Close
 // （sendMu.Lock）的用户 ErrorHandler 会与自身永久死锁。此处的
-// handler 正是这样做的；若死锁回归，2s 看门狗让测试失败而
-// 不是挂死整个套件。
+// handler 正是这样做的；若死锁回归，看门狗让测试失败而不是
+// 挂死整个套件。
+//
+// 0.1.0-43 确定性化：写失败由显式 disconnect 制造，不再依赖
+// "接受即 RST"与首条写入竞速（该夹具此前间歇失败/被 Skip）。
+// Reconnect=false 下 worker 的 writeWithRetry 立即按丢弃处理并
+// 上报；上报路径重入 Close 不得挂死（0.1.0-23 的回归点；如今
+// 上报在锁外/异步，结构上不可能再持锁重入）。
 func TestSafeSend_ErrorHandlerReentrantClose(t *testing.T) {
-	listener, err := listenTCP()
-	require.NoError(t, err, "listen")
-
-	// 接受一个连接后用 RST（SetLinger(0)）杀掉它：写立即失败且
-	// Reconnect=false 下 0.1.0-24 起按丢弃处理（不再空转重试）。
-	// 循环"接受即 RST"直到 listener 关闭（0.1.0-42）。此前的
-	// close(ready) 同步声称能"消除 RST 在初始拨号期间到达的竞争"，
-	// 但它只保证 goroutine 已启动——初始拨号会间歇性失败，而失败
-	// 即 t.Skipf，让本死锁回归在 CI 上间歇性地从未运行。
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			if tc, ok := conn.(*net.TCPConn); ok {
-				_ = tc.SetLinger(0)
-			}
-			_ = conn.Close()
-		}
-	}()
-
-	h := dialOrFail(t, Config{
-		Network:    "tcp",
-		Address:    listener.Addr().String(),
-		Tag:        "test",
-		BufferSize: 1,
-		Reconnect:  boolPtr(false),
+	addr, stop := holdServer(t)
+	h := mustNewHandler(t, Config{
+		Network:   "tcp",
+		Address:   addr,
+		Tag:       "test",
+		Reconnect: boolPtr(false),
 	})
 	var ehCalls atomic.Int32
 	h.SetErrorHandler(func(*mebsuta.HandlerError) {
@@ -775,17 +733,9 @@ func TestSafeSend_ErrorHandlerReentrantClose(t *testing.T) {
 		_ = h.Close() // 从错误报告内部重入 Close
 	})
 
-	// 确定性触发：RST 落地后连接已死且 Reconnect=false。第一条 INFO
-	// 被 processQueue 写失败并丢弃并上报；第二条 INFO 撞满
-	// BufferSize=1 的缓冲，safeSend 的丢弃上报随即发生——0.1.0-23
-	// 前它发生在 sendMu 读锁内，重入 Close 会死锁在锁上；重入
-	// Close 的 wg.Wait 自等待则由排空上界兜底。两条上报路径都不得
-	// 挂死调用方。
-	_ = listener.Close()
-	time.Sleep(10 * time.Millisecond) // 让 RST 到达客户端
-	_ = h.Handle(context.Background(), slog.NewRecord(time.Now(), slog.LevelInfo, "fill", 0))
-	time.Sleep(20 * time.Millisecond) // 让 processQueue 消费第一条并发现连接已死
-	_ = h.Handle(context.Background(), slog.NewRecord(time.Now(), slog.LevelInfo, "slot", 0))
+	h.disconnect()
+	stop()
+	_ = h.Handle(context.Background(), slog.NewRecord(time.Now(), slog.LevelInfo, "write-fails", 0))
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && ehCalls.Load() == 0 {
@@ -828,35 +778,115 @@ func TestFormatStructuredMessage_LogValuerResolved(t *testing.T) {
 
 func boolPtr(b bool) *bool { return &b }
 
-// dialOrFail 以 NewHandler 构造 handler，对初始拨号的瞬时失败重试，
-// 重试耗尽则让测试失败（0.1.0-42）。
-//
-// 取代此前的 t.Skipf("NewHandler failed during initial dial")：部分夹具
-// 的服务端故意接受连接后立刻 RST，RST 早于拨号完成时初始拨号就会失败
-// ——是夹具自身的竞态，不是环境问题。跳过等于这些回归（重入 Close
-// 死锁、有界排空）在 CI 上间歇性地从未运行。
-//
-// 只重试连接类错误：配置错误立即失败，不掩盖真正的缺陷。
-func dialOrFail(t *testing.T, cfg Config) *Handler {
+// holdServer 启动"接受并排空"的本地 TCP 服务：初始拨号可靠成功，
+// 连接持续可写可读。取代 0.1.0-42 的"接受即 RST"服务端——RST 与
+// 初始拨号/首条写入的竞态曾让夹具间歇性失败（无负载 1/250、CPU
+// 压力 2/800，0.1.0-43 复测）。写失败的确定性制造改由测试显式调用
+// 包内的 h.disconnect() 完成。stop 可提前关闭 listener（触发重连
+// 失败）；测试结束时 cleanup 兜底再关一次。
+func holdServer(t *testing.T) (addr string, stop func()) {
 	t.Helper()
-	const attempts = 5
-	var lastErr error
-	for i := 0; i < attempts; i++ {
-		h, err := NewHandler(cfg)
-		if err == nil {
-			return h
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	stopped := make(chan struct{})
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(io.Discard, c)
+			}(conn)
 		}
-		lastErr = err
-		var ce *mebsuta.ConfigError
-		if errors.As(err, &ce) {
-			require.FailNow(t, "NewHandler rejected the config", "%v", err)
-		}
-		if i < attempts-1 {
-			time.Sleep(20 * time.Millisecond)
-		}
+	}()
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			close(stopped)
+			_ = ln.Close()
+		})
 	}
-	require.FailNow(t, "NewHandler failed after retries", "last error: %v", lastErr)
-	return nil
+	t.Cleanup(stop)
+	return ln.Addr().String(), stop
+}
+
+// mustNewHandler 以 NewHandler 构造并对错误立即失败（0.1.0-43）：
+// holdServer 保证初始拨号成功，不存在需要重试的瞬时失败——
+// 取代 dialOrFail（它存在的唯一理由是 RST 夹具自身的竞态）。
+func mustNewHandler(t *testing.T, cfg Config) *Handler {
+	t.Helper()
+	h, err := NewHandler(cfg)
+	require.NoError(t, err)
+	return h
+}
+
+// TestSafeSend_ErrorBoundedBlockWhenSaturated（0.1.0-43，变异 M10
+// 回归）：缓冲饱和时 Error 级写入以 ErrorTimeout 为上界阻塞后丢弃。
+// 判定若从 "level >= LevelError" 退化为 ">"（变异 M10），Error 记录
+// 会走非阻塞路径立即丢弃——阻塞上界失守。
+func TestSafeSend_ErrorBoundedBlockWhenSaturated(t *testing.T) {
+	addr, _ := holdServer(t)
+	h := mustNewHandler(t, Config{
+		Network:      "tcp",
+		Address:      addr,
+		Tag:          "test",
+		BufferSize:   1,
+		ErrorTimeout: 300 * time.Millisecond,
+	})
+	defer func() { _ = h.Close() }()
+	gate := make(chan struct{})
+	h.writeGate = gate
+	defer close(gate)
+
+	// 第一条被 worker 取走并 park 在 writeGate；第二条占住唯一的
+	// 缓冲槽位；此后缓冲饱和。
+	_ = h.Handle(context.Background(), slog.NewRecord(time.Now(), slog.LevelInfo, "parked", 0))
+	require.Eventually(t, func() bool { return h.queue.Len() == 0 },
+		2*time.Second, 5*time.Millisecond, "worker never parked on the write gate")
+	_ = h.Handle(context.Background(), slog.NewRecord(time.Now(), slog.LevelInfo, "fill", 0))
+	require.Equal(t, 1, h.queue.Len(), "second INFO record must occupy the buffer")
+
+	// INFO：满即丢，不得阻塞。
+	start := time.Now()
+	err := h.Handle(context.Background(), slog.NewRecord(time.Now(), slog.LevelInfo, "instant-drop", 0))
+	require.Error(t, err, "saturated buffer must reject INFO")
+	require.Less(t, time.Since(start), 100*time.Millisecond, "INFO drop must be non-blocking")
+
+	// ERROR：有界阻塞到 ErrorTimeout 后丢弃。
+	start = time.Now()
+	err = h.Handle(context.Background(), slog.NewRecord(time.Now(), slog.LevelError, "bounded-block", 0))
+	require.Error(t, err, "saturated buffer must drop ERROR after the bound")
+	require.GreaterOrEqual(t, time.Since(start), 200*time.Millisecond,
+		"ERROR must block up to ErrorTimeout, not drop instantly")
+}
+
+// TestReconnectReportsRateLimited（0.1.0-43）：对端拒连时逐条消息的
+// 重连尝试曾 1:1 触发 ErrorHandler（实测 1000 条 → 1999 次回调）。
+// reportGate 限频后，整个排空窗口内的重连上报必须远小于消息数。
+func TestReconnectReportsRateLimited(t *testing.T) {
+	addr, stop := holdServer(t)
+	h := mustNewHandler(t, Config{Network: "tcp", Address: addr, Tag: "test", RetryDelay: time.Millisecond})
+	defer func() { _ = h.Close() }()
+	var reconnectReports atomic.Int64
+	h.SetErrorHandler(func(he *mebsuta.HandlerError) {
+		if he.Operation == "reconnect" {
+			reconnectReports.Add(1)
+		}
+	})
+	h.disconnect()
+	stop() // 此后重连一律被拒
+
+	const n = 300
+	for i := 0; i < n; i++ {
+		_ = h.Handle(context.Background(), slog.NewRecord(time.Now(), slog.LevelInfo, "m", 0))
+	}
+	require.Eventually(t, func() bool { return h.Dropped() >= n }, 10*time.Second, 20*time.Millisecond,
+		"all records must be dropped after the peer refuses")
+	time.Sleep(1100 * time.Millisecond) // 跨过一个限频窗口
+	require.Less(t, reconnectReports.Load(), int64(n/10),
+		"reconnect reports must be rate-limited, got %d for %d messages", reconnectReports.Load(), n)
 }
 
 type redactValuer struct{}
@@ -939,48 +969,31 @@ func TestFormatStructuredMessage_TruncateEscapedValue(t *testing.T) {
 // TestHandler_ConcurrentClose_WaitsForDrain：输掉 closing
 // CAS 的 Close 必须（有界地）等待第一个 Close 的排空，而不是在
 // 缓冲记录仍在刷出时返回。
+//
+// 0.1.0-43 确定性化：排空减速由 writeGate 接缝制造——worker 在
+// write 前阻塞到测试放行。旧夹具靠"对端不读 + TCP 缓冲"让写入
+// 变慢，实测第一个 Close 64µs 即返回，"等待排空"从未真正被验证。
 func TestHandler_ConcurrentClose_WaitsForDrain(t *testing.T) {
-	listener, err := listenTCP()
-	require.NoError(t, err, "listen")
-	defer func() { _ = listener.Close() }()
+	addr, _ := holdServer(t)
+	h := mustNewHandler(t, Config{Network: "tcp", Address: addr, Tag: "test"})
 
-	// 循环"接受即 RST"直到 listener 关闭（0.1.0-42）：只接受一次时，
-	// 初始拨号若撞上 RST 就失败，此前的 t.Skipf 让本回归间歇性地
-	// 从未运行。
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			if tc, ok := conn.(*net.TCPConn); ok {
-				_ = tc.SetLinger(0)
-			}
-			_ = conn.Close()
-		}
-	}()
+	gate := make(chan struct{})
+	h.writeGate = gate
 
-	h := dialOrFail(t, Config{
-		Network:    "tcp",
-		Address:    listener.Addr().String(),
-		Tag:        "test",
-		RetryDelay: 200 * time.Millisecond,
-	})
-	_ = listener.Close()
-
-	// 一条在途消息让 processQueue 在 Close 的 close(buffer) 之后
-	// 停留在 writeWithRetry 中 5 × 200ms，因此第一个 Close 的排空
-	// 可测量地慢（约 1s）。
+	// 一条在途消息：worker 取走后 park 在 writeGate，第一个 Close
+	// 的排空因此确定性地未完成。队列取空 = 消息已被 worker 取走
+	// = worker 必然卡在 writeGate（write 没有放行无法完成）。
 	r := slog.NewRecord(time.Now(), slog.LevelInfo, "in-flight", 0)
 	_ = h.Handle(context.Background(), r)
-	time.Sleep(50 * time.Millisecond) // 让 processQueue 取走该消息
+	require.Eventually(t, func() bool { return h.queue.Len() == 0 },
+		2*time.Second, 5*time.Millisecond, "worker never picked up the in-flight message")
 
 	firstDone := make(chan time.Time, 1)
 	go func() {
 		_ = h.Close()
 		firstDone <- time.Now()
 	}()
-	time.Sleep(100 * time.Millisecond) // 第二个 Close 在排空中途到达
+	time.Sleep(150 * time.Millisecond) // 第二个 Close 在排空中途到达
 
 	// 并发关闭者：都必须返回，谁都不得挂死。
 	const closers = 4
@@ -994,24 +1007,37 @@ func TestHandler_ConcurrentClose_WaitsForDrain(t *testing.T) {
 			secondDone <- time.Now()
 		}()
 	}
-	wg.Wait()
 
-	// 看门狗：每个落败 Close 都必须观察到第一个 Close 的完成。
+	// 排空仍未完成（worker 仍 park 在 writeGate）：此刻任何 Close
+	// 都不得返回——这正是"落败 Close 等待排空"的断言点。注意不能
+	// 先 wg.Wait：落败 Close 要等第一个 Close 完成才返回，那会把
+	// 整个观察窗口吃掉。
+	select {
+	case at := <-secondDone:
+		require.FailNow(t, "a losing Close returned while the drain was still in progress", "returned at %v", at)
+	case at := <-firstDone:
+		require.FailNow(t, "the first Close returned while the drain was still in progress", "returned at %v", at)
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	close(gate)
 	var first time.Time
 	select {
 	case first = <-firstDone:
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "first Close did not finish within 5s")
 	}
+	// 落败 Close 从 drainDone 唤醒有调度延迟：等待而非即时断言。
 	for range closers {
 		select {
 		case at := <-secondDone:
 			require.False(t, at.Before(first),
 				"a losing Close returned at %v before the first Close finished at %v — drain wait missing", at, first)
-		default:
-			require.FailNow(t, "a losing Close never recorded its return")
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "a losing Close did not return within 5s after the drain finished")
 		}
 	}
+	wg.Wait() // 全部 goroutine 退出（此刻都已完成）
 }
 
 // TestHandle_ClosingCountsDrop：Close 开始后到达的记录被丢弃并计数，
@@ -1025,14 +1051,15 @@ func TestHandle_ClosingCountsDrop(t *testing.T) {
 	require.Equal(t, int64(1), h.Dropped(), "Dropped() after Handle on closing handler")
 }
 
-// TestFormatJSONMessage_MarshalErrorEchoTruncated：marshal 失败错误
-// 报告以 %q 嵌入原始消息；回显必须截断（marshal
-// 失败的记录本身可能任意大）。
-func TestFormatJSONMessage_MarshalErrorEchoTruncated(t *testing.T) {
+// TestFormatJSONMessage_UnserializableAttrSalvaged（0.1.0-43）：单个
+// 不可编码属性被逐属性隔离——值替换为标记、兄弟属性与 envelope 保留，
+// 整帧仍是合法 JSON 且不再触发错误上报。0.1.0-42 及之前整帧替换为
+// safeData，attributes 之外的一切曾陪葬；marshal 失败的 %q 回显上报
+// 随之退化为防御性路径（隔离后的二次编码恒为字符串，实践不可达）。
+func TestFormatJSONMessage_UnserializableAttrSalvaged(t *testing.T) {
 	h := newTestHandler(t)
 	h.cfg.JSONInMessage = true
 
-	const longLen = 8 * 1024
 	captured := make(chan string, 1)
 	h.SetErrorHandler(func(he *mebsuta.HandlerError) {
 		select {
@@ -1044,27 +1071,29 @@ func TestFormatJSONMessage_MarshalErrorEchoTruncated(t *testing.T) {
 	entry := logEntry{
 		Time:    time.Date(2026, 8, 22, 10, 0, 0, 0, time.UTC),
 		Level:   slog.LevelInfo,
-		Message: "HEAD" + strings.Repeat("x", longLen) + "TAIL",
-		Attrs:   []slog.Attr{slog.Any("chan", make(chan int))}, // 不可 marshal → 触发兜底
+		Message: "must-survive",
+		Attrs: []slog.Attr{
+			slog.Any("chan", make(chan int)),      // 不可编码 → 隔离
+			slog.String("user", "u-42"),           // 兄弟属性：必须幸存
+			slog.String("cyclic_marker", "plain"), // 帧内可见性哨兵
+		},
 	}
 	frame := h.formatJSONMessage(entry, entry.Time.In(time.UTC), 14, "testhost", 1234)
-	require.NotEmpty(t, frame, "formatJSONMessage returned empty fallback frame")
+	require.NotEmpty(t, frame, "formatJSONMessage returned empty frame")
+
+	// RFC5424 帧头之后的 JSON 部分（SD 无参数时为 "-"，随后是 MSG）。
+	jsonPart := frame[strings.Index(frame, "{"):]
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(jsonPart)), &parsed), "frame payload is not valid JSON: %s", frame)
+	require.Equal(t, "must-survive", parsed["message"], "message must survive attr isolation")
+	attrs := parsed["attributes"].(map[string]any)
+	require.Contains(t, attrs["chan"], "<unserializable:", "unserializable value replaced by a marker")
+	require.Equal(t, "u-42", attrs["user"], "sibling attribute must survive")
 
 	select {
 	case e := <-captured:
-		start := strings.Index(e, `msg="`)
-		end := strings.Index(e[start:], `", level`)
-		require.GreaterOrEqual(t, start, 0, "marshal error missing msg echo: %s", e)
-		require.GreaterOrEqual(t, end, 0, "marshal error missing msg echo: %s", e)
-		echo := e[start+len(`msg="`) : start+end]
-		require.LessOrEqual(t, len(echo), maxMarshalEchoBytes+len(`...`),
-			"echoed msg length = %d, want ≤ %d", len(echo), maxMarshalEchoBytes+len(`...`))
-		require.Contains(t, echo, "HEAD", "echo should keep the head")
-		require.True(t, strings.HasSuffix(echo, "..."),
-			"echo should end with the truncation mark, got %q", echo[:min(len(echo), 64)]+"...")
-		require.NotContains(t, echo, "TAIL", "echo must not retain the tail of an over-budget message")
+		require.FailNow(t, "salvage must not raise a marshal error report", "got: %s", e)
 	default:
-		require.FailNow(t, "marshal failure was not reported to the ErrorHandler")
 	}
 }
 

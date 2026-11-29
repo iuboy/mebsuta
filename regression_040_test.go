@@ -216,8 +216,8 @@ func (d DiscardHandler) WithGroup(string) slog.Handler           { return d }
 
 // TestJSONHandler_MarshalFailureKeepsEnvelope:嵌套 NaN 曾让编码失败直接
 // 落到最小回退记录——消息文本降级为固定占位。0.1.0-40 起第一级降级
-// 保留 time/level/message 与已提升审计字段,attributes 换成携带原因的
-// 截断标记(实验对照:消息原文得以保留)。
+// 保留 time/level/message 与已提升审计字段;0.1.0-43 起逐属性隔离——
+// 坏值替换为标记,兄弟属性不再陪葬。
 func TestJSONHandler_MarshalFailureKeepsEnvelope(t *testing.T) {
 	var buf bytes.Buffer
 	h := newContractJSONHandler(&buf, nil)
@@ -237,7 +237,7 @@ func TestJSONHandler_MarshalFailureKeepsEnvelope(t *testing.T) {
 	require.Equal(t, "login", parsed["event_type"])
 	attrs := parsed["attributes"].(map[string]any)
 	require.Equal(t, true, attrs["_truncated"])
-	require.Contains(t, attrs["_marshal_error"], "unsupported", "cause must be recorded")
+	require.Contains(t, attrs["nested"], "<unserializable:", "cause must be visible on the failing attribute")
 }
 
 // ---------------------------------------------------------------------------

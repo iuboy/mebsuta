@@ -161,8 +161,8 @@ func (w *Writer) Write(p []byte) (int, error) {
 	// H1：rotateLocked 可能失败（磁盘满、权限、恢复失败），
 	// 导致 w.file == nil。重新检查以避免空指针 panic。
 	if w.file == nil {
-		w.mu.Unlock()
 		w.dispatchRotateErrors()
+		w.mu.Unlock()
 		return 0, os.ErrClosed
 	}
 
@@ -188,15 +188,17 @@ func (w *Writer) Write(p []byte) (int, error) {
 	// 仍在持有 mu 时快照 closed，避免并发的 Close
 	// 让一次成功写入莫名返回 os.ErrClosed。
 	isClosed := w.closed.Load()
-	w.mu.Unlock()
 
-	// M4/0.1.0-40：在锁外、且在独立 goroutine 中上报轮转错误。同步路径
-	// 曾在调用方仍持有上层锁（如 contractJSONHandler 的编码互斥锁）时
-	// 运行用户 OnError 回调——回调若经同一 logger 记录错误，会再次尝试
-	// 取上层锁，触发不可恢复的 fatal deadlock（模拟磁盘满已复现，退出码
-	// 2）。异步派发后回调运行时上层锁已释放，重入安全；错误派发频率受
-	// writeGate/轮转冷却约束（每秒至多一批），goroutine 为短生命周期。
+	// 0.1.0-43：派发注册移入锁内。dispatchWg.Add 与 Close 的
+	// dispatchWg.Wait 之间此前存在窄竞态——Close 释放 w.mu 后、并发
+	// Write 尚未执行到锁外 Add 时，Wait 可能已经返回，最后一批错误
+	// 报告丢失。Add 持 w.mu 后，Close 在 w.mu 之后的 Wait 就有了全序
+	// 保证：任何 Write 的 Add 要么先于 Close 取锁完成，要么根本不会
+	// 发生（closed=true 已拒之门外）。回调仍在独立 goroutine 运行
+	//（M4 语义不变：用户回调永不持有 w.mu——dispatchRotateErrors
+	// 内部只触碰 errMu 与 dispatchWg，goroutine 只读 onError）。
 	w.dispatchRotateErrors()
+	w.mu.Unlock()
 
 	// 若写后轮转失败并关闭了 writer，写入本身
 	// 仍算成功——返回写入字节数，让下一次 Write 返回 ErrClosed。
@@ -395,10 +397,13 @@ func (w *Writer) reportRotateErrors() {
 }
 
 // dispatchRotateErrors 在独立 goroutine 中上报待处理的轮转错误。
-// Write 路径专用：回调运行时调用方的上层锁（编码互斥锁等）已释放，
-// 用户回调经同一 logger 重入不会自锁（0.1.0-40，P0 死锁修复）。
-// goroutine 归属：Write 启动，生命周期 = 本批回调返回；投递频率受
-// writeGate（写失败每秒一条）与轮转失败冷却（每秒一批）约束。
+// Write 路径专用：回调在独立 goroutine 运行，用户回调经同一 logger
+// 重入不会自锁（0.1.0-40，P0 死锁修复）。
+// 0.1.0-43 起 Add 在 w.mu 之内执行（调用方 Write 持锁），与 Close
+// 在 w.mu 之外的 dispatchWg.Wait 形成全序——此前的锁外 Add 与
+// Wait 存在窄竞态，最后一批报告可能丢失。goroutine 归属：Write
+// 启动，生命周期 = 本批回调返回；投递频率受 writeGate（写失败每秒
+// 一条）与轮转失败冷却（每秒一批）约束。
 func (w *Writer) dispatchRotateErrors() {
 	errs := w.takeRotateErrors()
 	if len(errs) == 0 {

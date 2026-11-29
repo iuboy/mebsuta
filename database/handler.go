@@ -543,8 +543,23 @@ func (h *Handler) recordToDBEntry(ctx context.Context, r slog.Record) dbLogEntry
 	if len(fields) > 0 {
 		data, err := json.Marshal(fields)
 		if err != nil {
-			h.errorHandler.Report(&mebsuta.HandlerError{Component: "database", Operation: "marshal", Err: fmt.Errorf("marshal fields: %w", err)})
-			data = []byte("{}")
+			// 逐属性隔离（0.1.0-43）：只替换编码失败的值——此前整文档
+			// 替换 "{}"，一条 chan 属性曾让同记录的 user/id 全部落库
+			// 为空（实验复现）。值级探测与整体编码同一套判定；隔离后
+			// 仍失败才落 "{}"。上报走丢弃限频：损坏负载常成批出现，
+			// 逐条 1:1 上报曾实测 1000 次/千条。
+			for k, v := range fields {
+				if _, merr := json.Marshal(v); merr != nil {
+					fields[k] = "<unserializable: " + merr.Error() + ">"
+				}
+			}
+			data, err = json.Marshal(fields)
+			if err != nil {
+				if h.shouldReportDrop() {
+					h.errorHandler.Report(&mebsuta.HandlerError{Component: "database", Operation: "marshal", Err: fmt.Errorf("marshal fields: %w", err)})
+				}
+				data = []byte("{}")
+			}
 		}
 		// 兜底净化（0.1.0-40）：attrutil 只净化字符串叶子与键，KindAny
 		// 载荷（嵌套 map、结构体）里的 NUL 经 encoding/json 变成
@@ -618,8 +633,8 @@ var truncatedFieldsJSON = json.RawMessage(`{"mebsuta_truncated":true}`)
 // 再翻三倍。
 //
 // cfg.MaxRecordBytes 为零时跳过检查：只可能出现在
-// NewHandler 之外构建的 Handler（测试），因为 Validate 会把
-// 该字段钳制到 [1, MaxRecordBytesCap]。
+// NewHandler 之外构建的 Handler（测试），因为 Validate 拒绝
+// [1, MaxRecordBytesCap] 之外的取值（0.1.0-40 起钳制改为 fail-fast）。
 func (h *Handler) applyRecordLimit(entry *dbLogEntry) {
 	maxBytes := h.cfg.MaxRecordBytes
 	if maxBytes <= 0 {

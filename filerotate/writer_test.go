@@ -922,6 +922,11 @@ func TestCompressResidual_NewDoesNotBlock(t *testing.T) {
 // TestOpenAppend_NarrowsExistingMode:已存在文件的权限宽于配置时收敛
 // 到配置值(F2)——0600 的承诺此前只对新建文件生效。
 func TestOpenAppend_NarrowsExistingMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// 0.1.0-43：POSIX 权限断言在 windows 无意义（Perm 恒 0666），
+		// 此前无守卫让 windows CI 必红。
+		t.Skip("POSIX file permissions are not meaningful on Windows")
+	}
 	dir := t.TempDir()
 	root, err := os.OpenRoot(dir)
 	require.NoError(t, err)
@@ -983,6 +988,13 @@ func TestWriter_RotationFailureCooldown(t *testing.T) {
 	elapsed := time.Since(start)
 	require.Less(t, elapsed, 2*time.Second,
 		"cooldown window: 20 writes must not re-pay 20 full rotation attempts")
+	// 0.1.0-43 强化（变异 M06 回归）：冷却失效（1s → 1ns）只让上面
+	// 的耗时断言滑过（20 次全额轮转 ~86ms < 2s）。冷却窗内的重试
+	// 次数是有界可数的：20 条快写落在一个冷却窗内，至多 1 次重试、
+	// 至多数条 OnError；失效则逐次重试、上报数随写入数线性增长。
+	require.LessOrEqual(t, reports.Load()-r0, int64(3),
+		"cooldown must cap rotation retries: %d reports for 20 writes within one cooldown window",
+		reports.Load()-r0)
 	t.Logf("20 writes under persistent rotation failure took %v (reports before=%d after=%d)", elapsed, r0, reports.Load())
 }
 

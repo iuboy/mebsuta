@@ -7,14 +7,19 @@ import (
 )
 
 // SanitizeText 把 s 清洗为数据库文本列可安全存储的 UTF-8：非法字节
-// 序列替换为 U+FFFD，剔除 NUL。PostgreSQL 的 TEXT 列拒绝 NUL 字节，
+// 序列与 NUL 都替换为 U+FFFD。PostgreSQL 的 TEXT 列拒绝 NUL 字节，
 // 且非 UTF-8 编码会触发编码错误——一条脏消息足以让整个 INSERT 批次
 // 被拒（审查 U3）。合法输入零代价直通。
+//
+// 0.1.0-43 起 NUL 不再静默剔除而是替换为 U+FFFD：清洗是传输需要的
+// 妥协，不是证据销毁——攻击载荷里恰好落在字段分隔位置的 NUL 曾被
+// 无痕抹掉，落库内容与原始输入的比对因此失真。U+FFFD 在所有下游
+// （TEXT/jsonb/syslog SD/OTel）都合法，且肉眼可见。
 func SanitizeText(s string) string {
 	if utf8.ValidString(s) && !strings.ContainsRune(s, '\x00') {
 		return s
 	}
-	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "")
+	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "\uFFFD")
 }
 
 // nulEscape 是 encoding/json 对 NUL 字节的转义形态。jsonb 列在服务端

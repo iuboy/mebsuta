@@ -12,6 +12,126 @@
 版本号已被占用即视为重复：rev 向后延续至下一个未占用值，已发布版本号永不
 重用或覆盖。
 
+## [0.1.0-43] - 2026-11-29
+
+### Fixed — P0 进程安全
+
+- **环属性击杀进程**（P0，实验复现：一次 Handle 即 `fatal error: stack
+  overflow`，不可 recover；Go 1.26.10/1.27.4 一致）：fmt 的 `%v`/`%+v`
+  对自引用的 map/切片/指针结构没有环保护。四处输出端中招——syslog
+  SD-PARAM（`attr.Value.String()`）、OTLP 复合回退、mbta 编码失败回退、
+  console 格式（stdlib TextHandler，stdlib 自身同样倒下）。新增
+  `internal/textutil.SafeFormat`：reflect 有界遍历（环 → `<cycle>`、
+  深度/条目/总长封顶，指针/映射按地址记访集合并保活防地址复用），
+  标量（含长字符串）不经复合上限直通——三处 `%v` 全部替换；console
+  在 `ReplaceAttr` 对编码失败的 KindAny 值做环安全替换（可编码值输出
+  零变化）。SD-PARAM 的嵌入结构体/Stringer 渲染与旧 `%+v` 一致。
+
+### Fixed — 数据正确性（契约矩阵实测）
+
+- **编码失败逐属性隔离**（JSON 契约 / syslog JSON-in-message /
+  database fields）：此前一条不可编码属性（chan/func/NaN/环）让整组
+  属性被替换为标记或 `"{}"`，同记录的 user/id 等现场全部陪葬（实验
+  复现）。现在值级探测（json.Marshal 与整体编码同一套判定，对环返回
+  错误而非失控递归）后只替换失败值，兄弟属性与 envelope 保留。
+- **syslog JSON 预算不再无谓砍消息**：attributes 整体让位后先检查
+  是否已放得下再考虑减半——此前多属性记录的 message 曾被不必要地
+  清空（2000 属性实验复现 `message:""`）。
+- **内联组保留**：`slog.Group("", "a", 1)` 是 slog 合法形态（官方
+  handler 输出子键），attrutil 此前被空键早退整体丢弃——JSON/syslog
+  JSON/database 三条管线受累（实验复现）。组递归先于空键判断，空组
+  名语义为匿名层（子键沿用外层前缀）；syslog SD 侧同步对齐（嵌套空
+  键叶子不再产生 `g.` 尾点 PARAM-NAME）；mbta 展平同步（空组名匿名
+  化、空键叶子按清洁丢弃计入 droppedAttrs）。
+- **Async 派生视图丢外层 group**：`WithGroup(a).WithAttrs(k).
+  WithGroup(b)` + 记录属性 x 的 slog 语义是 `a.b.x`，异步视图此前在
+  attrs→group 处断裂输出 `b.x`（实验复现）。`asyncAttrsHandler` 补
+  记 group 路径。
+- **NUL 改为可见替换**（行为变更）：`textutil.SanitizeText` 把 NUL
+  从静默剥除改为替换 U+FFFD（非法 UTF-8 既有规则）——清洗是传输
+  妥协不是证据销毁，载荷分界处的 NUL 曾被无痕抹掉。mbta 属性值此前
+  原样透传脏值，现同规则净化。
+
+### Changed — 可观测性
+
+- **stdout 写失败不再是盲区**（行为变更）：断管后 Handle 返回的错误
+  被 slog 丢弃，此前无上报无计数（实验复现 Dropped=0）。StdoutHandler
+  新增 ErrorSlot（实现 ErrorHandlerSetter）、限频上报（每秒至多一次）
+  与 `Dropped()` 计数（实现 DroppedCounter）。
+- **syslog 重连/keep-alive/marshal 上报限频**：对端拒连时每条消息曾
+  触发至多 2 次 reconnect 上报（实测 1000 条 → 1999 次回调）；新增
+  `reportGate`（每秒至多一次）覆盖队列外连接类与 marshal 上报。
+- **database marshal 失败上报限频**：损坏负载 1:1 上报曾实测 1000
+  次/千条，改走既有丢弃限频闸。
+- **`mebsuta.Flush` 覆盖异步缓冲**：此前只识别 syslog/mbta，50 条
+  入队后 Flush 微秒级返回、下游收到 0 条（实验复现）。AsyncHandler
+  新增 `Flush(timeout)`（排空"已入队"语义，与 syslog 一致；已进入
+  关闭流程时 no-op）。
+- **database 拨号上界**（行为变更）：`OpenGorm`（handler/exporters/
+  telemetry 共用路径）默认 10s 超时——SYN 黑洞的不可达主机曾让
+  `NewHandler` 阻塞 75s 才报错。DSN 自带 `connect_timeout` 时不叠加；
+  超时后迟到的会话由收割者关闭，不泄漏连接池。
+- **AsyncHandler.Dropped 零值安全**：未经构造的 Handler 此前 panic
+  （U5 纪律补齐）。
+
+### Fixed — 关停与竞态
+
+- **filerotate dispatchWg 窄竞态**：Write 路径的 `dispatchWg.Add` 与
+  Close 的 `Wait` 此前无全序——极端调度下 Close 可在最后一批错误
+  派发注册前返回，报告丢失。Add 移入 `w.mu` 内（回调仍在独立
+  goroutine 运行，M4 语义不变）。
+
+### Changed — CI 与发布链路
+
+- **Windows 矩阵可绿**：`database/handler_test.go` 的 `syscall.Dup`
+  此前让 windows 上整个测试包编译失败（vet/test 均挂）——captureFD1
+  按平台拆分（unix 实现 / windows 替身 Skip）；`TestOpenAppend_
+  NarrowsExistingMode` 补 POSIX 权限 skip。windows 逐包测试编译实测
+  全通过；darwin-amd64/linux-386 build/vet/测试编译同验通过。
+- **Release 说明不再为空**：`release.yml` 的 awk 找 `## [v0.1.0-42`，
+  而 CHANGELOG 标题无 `v` 前缀——本地复算取 0 字节，GitHub Release
+  曾带空说明。先剥 `v`/`go/v` 前缀取版本号、旧世系前缀兜底、两者皆
+  失败则显式报错不发布。
+- **文档漂移收口**：README 的 `WithAsync`（已删除）、
+  `SetFileMaxAge(logger,…)`（签名过时）、`DefaultErrorHandler` 缺
+  `()`、版本钉更新至 v0.1.0-43、SIGPIPE 小节补新上报行为；
+  `otlp` godoc 引用已删除的 `mebsuta.StartSpan`、[]byte 形态说明
+  改为如实描述（OTel 原始字符串 vs JSON/database base64，有意不同）；
+  `docs/TESTING.md` 两处不存在的测试名（`TestWriter_MaxBackups` →
+  `TestWriter_LogicalBackupCount`、`TestSyslogHandler_*` →
+  `TestFormatMessage_RFC3164/RFC5424Default`）；database 两处"钳制"
+  注释对齐拒绝语义。
+
+### Changed — 测试基础设施（syslog 夹具确定性化）
+
+- **"接受即 RST" 夹具退役**（0.1.0-42 引入的竞态，0.1.0-43 复测：
+  无负载 1/250、CPU 压力 2/800 失败）：RST 与初始拨号/首条写入竞速
+  让 `dialOrFail` 耗尽或错误处理器合理地不被调用。新夹具
+  `holdServer`（接受并排空，初始拨号可靠）+ 显式 `disconnect()` 制造
+  写失败；三个测试（SetErrorHandler / ReentrantClose /
+  ConcurrentClose）重写为确定性编排，删除 `dialOrFail`。
+- **并发 Close 测试真正验证"等待排空"**：旧夹具靠"对端不读 + TCP
+  缓冲"减速，实测第一个 Close 64µs 返回——断言从未被真正触达。
+  新增未导出 `writeGate` 接缝（生产恒 nil，worker 写出前 park；
+  mbta `retryAfter` 同款先例），worker park 后第一个 Close 不得在
+  排空完成前返回（正反两个方向都断言）。
+- **变异存活项补测**（0.1.0-42 轮变异抽检 9 个存活的收口）：
+  M06 轮转冷却（上报次数上界）、M08 SQLSTATE 22 前缀分类（pgconn
+  逐码）、M10 syslog Error 有界阻塞（饱和编排）、M15 预算含换行
+  （恰等/超一字节两边界；同时把实现修正为文档承诺的"含换行"语义）、
+  M16 提取器不改调用方记录、M20 表名 63 字符上限、M21 截断标记
+  边界（0–7 字节逐点 + 多字节）、M25 NUL 键可见替换、M29 safeMulti
+  克隆隔离（污染型兄弟 handler）。
+- **新增回归**：环 map/指针环 × JSON/console、OTLP/mbta 环渲染、
+  syslog JSON 隔离、database 隔离/表名/NUL、SafeFormat 全性质、
+  截断边界、内联组/匿名层/空键、Async group 链、Async Flush、
+  stdout 断管、重连上报限频。
+
+### 既有测试对齐
+
+- 3 个 `_marshal_error` 断言迁移到逐属性隔离语义（坏值标记 + 兄弟
+  幸存）；NUL 字段断言迁移到 U+FFFD 形态。
+
 ## [0.1.0-42] - 2026-11-29
 
 ### Changed — 测试基础设施：定时器可注入，回归不再被跳过

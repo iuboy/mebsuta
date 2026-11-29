@@ -310,10 +310,11 @@ func Dropped(h slog.Handler) int64 {
 	return total
 }
 
-// Flush 对 handler 图内全部支持刷写的 handler(syslog、mbta)执行
-// Flush 并聚合错误(统一运维入口，0.1.0-26 起)。无可刷写 handler 时
-// 返回 nil(stdout/file 形态等)。超时传给每个 Flush；0 由各 handler
-// 取自己的默认。
+// Flush 对 handler 图内全部支持刷写的 handler(syslog、mbta、async)
+// 执行 Flush 并聚合错误(统一运维入口，0.1.0-26 起；0.1.0-43 起覆盖
+// AsyncHandler——此前异步缓冲里的未刷记录对统一 Flush 不可见)。
+// 无可刷写 handler 时返回 nil(stdout/file 形态等)。超时传给每个
+// Flush；0 由各 handler 取自己的默认。
 func Flush(h slog.Handler, timeout time.Duration) error {
 	if h == nil {
 		return nil

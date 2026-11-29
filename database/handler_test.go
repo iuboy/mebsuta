@@ -1,19 +1,15 @@
 package database
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1127,45 +1123,10 @@ func TestHandler_BatchWrite(t *testing.T) {
 }
 
 // captureFD1 在 fn 执行期间把文件描述符 1 重定向到管道，
-// 并返回写入其中的全部内容。
-func captureFD1(t *testing.T, fn func()) string {
-	t.Helper()
-
-	pipeR, pipeW, err := os.Pipe()
-	require.NoError(t, err)
-
-	saved, err := syscall.Dup(1)
-	require.NoError(t, err)
-
-	// 让 fd 1 指向管道写端，再丢弃原始句柄，
-	// fd 1 就是写端的唯一引用。
-	require.NoError(t, syscall.Close(1))
-	if _, err := syscall.Dup(int(pipeW.Fd())); err != nil {
-		// 测试失败前尽力恢复。
-		_, _ = syscall.Dup(saved)
-		_ = syscall.Close(saved)
-		_ = pipeR.Close()
-		_ = pipeW.Close()
-		require.FailNow(t, "dup pipe onto stdout: %v", err)
-	}
-	_ = pipeW.Close()
-
-	fn()
-
-	// 排空管道前先恢复真正的 stdout：关闭 fd 1 并把
-	// saved 复制回去会释放最后一个写端引用，
-	// 下方的读取因此遇到 EOF 而不是永久阻塞。
-	require.NoError(t, syscall.Close(1))
-	_, err = syscall.Dup(saved)
-	require.NoError(t, err)
-	require.NoError(t, syscall.Close(saved))
-
-	var out bytes.Buffer
-	_, err = io.Copy(&out, pipeR)
-	require.NoError(t, err)
-	require.NoError(t, pipeR.Close())
-	return out.String()
-}
+// 并返回写入其中的全部内容。实现按平台拆分（0.1.0-43）：unix 见
+// handler_test_unix.go，windows 见 handler_test_windows.go——
+// syscall.Dup 在 windows 上不存在，此前整个测试包在 windows CI
+// 矩阵上编译失败。
 
 // TestNewHandler_GormConfigDiscardsLogger 钉住静默决策：handler
 // 打开的每个 gorm 会话都必须使用 logger.Discard。
@@ -1278,6 +1239,10 @@ func (s leakySigner) Algorithm() string                        { return "LEAKY" 
 // NUL 经 encoding/json 编码为 \u0000,jsonb 列在服务端拒绝该转义——
 // 端到端复现过一条脏属性拖垮整批。叶子净化(attrutil)与 marshal 兜底
 // (SanitizeJSONBytes) 之后,产物不得含该转义。
+//
+// 0.1.0-43 起 NUL 替换为 U+FFFD 而非静默剥除：清洗是传输妥协，不是
+// 证据销毁——载荷分界处的 NUL 曾被无痕抹掉，落库内容与原始输入的
+// 比对因此失真。
 func TestRecordToDBEntry_FieldsFreeOfNulEscape(t *testing.T) {
 	h, _ := newSQLiteHandler(t)
 
@@ -1289,9 +1254,9 @@ func TestRecordToDBEntry_FieldsFreeOfNulEscape(t *testing.T) {
 	entry := h.recordToDBEntry(context.Background(), r)
 
 	require.NotContains(t, string(entry.Fields), `\u0000`, "fields must not carry the \\u0000 escape")
-	// 字符串叶子经 attrutil 净化(NUL 剥除);KindAny 载荷经 marshal 兜底
-	// (转义文本改写为 \ufffd——jsonb 接受该转义,仅拒绝 \u0000)。
-	require.Contains(t, string(entry.Fields), "fixedwidth")
+	// 字符串叶子经 attrutil 净化(NUL → U+FFFD);KindAny 载荷经 marshal
+	// 兜底(转义文本改写为 \ufffd——jsonb 接受该转义,仅拒绝 \u0000)。
+	require.Contains(t, string(entry.Fields), "fixed\ufffdwidth")
 	require.Contains(t, string(entry.Fields), `a\ufffdb`)
 }
 

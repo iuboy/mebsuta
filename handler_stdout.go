@@ -2,10 +2,12 @@ package mebsuta
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/iuboy/mebsuta/internal/handlerkit"
@@ -17,6 +19,14 @@ type StdoutHandler struct {
 	handlerCore
 	cfg   StdoutConfig
 	inner slog.Handler // 底层 contractJSONHandler 或 slog.TextHandler
+	// errorHandler/writeFailed/writeGate 支撑写失败的可观测（0.1.0-43）：
+	// 断管后 Handle 返回的错误被 slog 丢弃，此前既无上报也无计数——
+	// stdout 被关闭或磁盘满对运维完全不可见（实验复现：断管后
+	// Dropped=0、无任何上报）。上报限频每秒至多一次（断管时每条
+	// 记录都会失败）；克隆共享同一槽位。
+	errorHandler *handlerkit.ErrorSlot
+	writeFailed  atomic.Int64
+	writeGate    handlerkit.RateGate
 }
 
 // NewStdoutHandler 创建用 cfg 写 stdout 的 StdoutHandler。
@@ -32,8 +42,9 @@ func newStdoutHandlerWithWriter(w io.Writer, cfg StdoutConfig) (*StdoutHandler, 
 		return nil, fmt.Errorf("mebsuta: %w", err)
 	}
 	h := &StdoutHandler{
-		handlerCore: newHandlerCore(),
-		cfg:         cfg,
+		handlerCore:  newHandlerCore(),
+		cfg:          cfg,
+		errorHandler: handlerkit.NewErrorSlot(DefaultErrorHandler()),
 	}
 	h.inner = newInnerHandler(w, EncodingType(cfg.Format), replaceAttr(cfg.Timezone), cfg.Timezone, cfg.MaxRecordBytes, cfg.AddSource)
 	return h, nil
@@ -46,25 +57,52 @@ func (h *StdoutHandler) Enabled(_ context.Context, level slog.Level) bool {
 
 // Handle 实现 slog.Handler。
 func (h *StdoutHandler) Handle(ctx context.Context, r slog.Record) error {
-	return h.inner.Handle(ctx, r)
+	err := h.inner.Handle(ctx, r)
+	if err != nil {
+		// 写失败计数 + 限频上报；错误仍原样返回给调用方（slog 会
+		// 丢弃它——这条上报路径是 stdout 故障的唯一可见面）。
+		total := h.writeFailed.Add(1)
+		if h.writeGate.Allow() {
+			h.errorHandler.Report(&HandlerError{
+				Component: "stdout",
+				Operation: "write",
+				Err:       fmt.Errorf("stdout write failed (total failed: %d): %w", total, err),
+			})
+		}
+	}
+	return err
 }
 
 // WithAttrs 实现 slog.Handler。
 func (h *StdoutHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	return &StdoutHandler{
-		handlerCore: h.handlerCore, // 保留身份供 CloseAll 去重
-		cfg:         h.cfg,
-		inner:       h.inner.WithAttrs(attrs),
+		handlerCore:  h.handlerCore, // 保留身份供 CloseAll 去重
+		cfg:          h.cfg,
+		inner:        h.inner.WithAttrs(attrs),
+		errorHandler: h.errorHandler,
 	}
 }
 
 // WithGroup 实现 slog.Handler。
 func (h *StdoutHandler) WithGroup(name string) slog.Handler {
 	return &StdoutHandler{
-		handlerCore: h.handlerCore, // 保留身份供 CloseAll 去重
-		cfg:         h.cfg,
-		inner:       h.inner.WithGroup(name),
+		handlerCore:  h.handlerCore, // 保留身份供 CloseAll 去重
+		cfg:          h.cfg,
+		inner:        h.inner.WithGroup(name),
+		errorHandler: h.errorHandler,
 	}
+}
+
+// SetErrorHandler 热换错误槽位。实现 ErrorHandlerSetter：WithErrorHandler
+// 得以传播到本 handler（0.1.0-43 起 stdout 写失败不再是盲区）。
+func (h *StdoutHandler) SetErrorHandler(fn ErrorHandler) {
+	h.errorHandler.Store(fn)
+}
+
+// Dropped 返回写失败累计次数。实现 DroppedCounter：stdout 断管/磁盘满
+// 对 MetricsHandler 的丢弃观测可见（与 FileHandler 同款，0.1.0-43）。
+func (h *StdoutHandler) Dropped() int64 {
+	return h.writeFailed.Load()
 }
 
 // SetLevel 运行时热调级别（0.1.0-14）。仅当构造期 Level 传入
@@ -86,19 +124,32 @@ func (h *StdoutHandler) unwrapHandler() slog.Handler {
 }
 
 var (
-	_ slog.Handler     = (*StdoutHandler)(nil)
-	_ io.Closer        = (*StdoutHandler)(nil)
-	_ handlerUnwrapper = (*StdoutHandler)(nil)
+	_ slog.Handler       = (*StdoutHandler)(nil)
+	_ io.Closer          = (*StdoutHandler)(nil)
+	_ handlerUnwrapper   = (*StdoutHandler)(nil)
+	_ DroppedCounter     = (*StdoutHandler)(nil)
+	_ ErrorHandlerSetter = (*StdoutHandler)(nil)
 )
 
 // replaceAttr 返回 TextHandler 的 ReplaceAttr:time 属性转到指定时区,
 // level 属性映射为规范文本——AUDIT 此前渲染为 slog 数值形式
 // "ERROR+4"(B7)。用于 console 输出。loc 为 nil 时用 UTC。
+//
+// 环防护（0.1.0-43）：TextHandler 对 KindAny 载荷走 fmt %+v，而 fmt
+// 对自引用的 map/指针结构没有环保护——一条带父指针的树节点曾让
+// 进程 fatal stack overflow（不可 recover，实验复现）。可编码值
+// 原样放行（输出零变化）；仅编码失败的复合值替换为环安全的有界
+// 文本。注意守卫必须先于 groups 早退：嵌套在组内的值同样会经 fmt。
 func replaceAttr(loc *time.Location) func([]string, slog.Attr) slog.Attr {
 	if loc == nil {
 		loc = time.UTC
 	}
 	return func(groups []string, a slog.Attr) slog.Attr {
+		if a.Value.Kind() == slog.KindAny {
+			if _, err := json.Marshal(a.Value.Any()); err != nil {
+				return slog.String(a.Key, textutil.SafeFormat(a.Value.Any()))
+			}
+		}
 		if len(groups) != 0 {
 			return a
 		}

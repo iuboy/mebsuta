@@ -92,8 +92,18 @@ type Handler struct {
 	cancel         context.CancelFunc
 	closing        atomic.Bool
 	attrDropWarned atomic.Bool // RFC3164 属性丢弃的一次性告警
-	location       *time.Location
-	errorHandler   *handlerkit.ErrorSlot
+	// reportGate 限频队列外的连接/marshal 类上报（0.1.0-43）：对端
+	// 拒连时每条消息曾触发至多 2 次 reconnect 上报（实测 1000 条
+	// → 1999 次回调）；丢弃上报的限频在 Queue 内，本闸覆盖其余
+	// 逐条路径。
+	reportGate handlerkit.RateGate
+	// writeGate 由测试注入（生产恒 nil）：worker 在写出前阻塞，
+	// 供饱和/并发关闭类用例做确定性编排。park 发生在取 connMu
+	// 之前，不阻塞并发的 reconnect/disconnect；尊重 ctx 取消——
+	// Close 排空超时后 cancel 能解开被卡住的 worker。
+	writeGate    chan struct{}
+	location     *time.Location
+	errorHandler *handlerkit.ErrorSlot
 }
 
 // NewHandler 创建连接到 cfg 所指定 syslog 服务的 Handler。
@@ -357,9 +367,13 @@ func (h *Handler) dialLocked() (net.Conn, error) {
 	}
 	if tc, ok := conn.(*net.TCPConn); ok {
 		if err := tc.SetKeepAlive(true); err != nil {
-			h.errorHandler.Report(&mebsuta.HandlerError{Component: "syslog", Operation: "connect", Err: fmt.Errorf("set keep-alive: %w", err)})
+			if h.reportGate.Allow() {
+				h.errorHandler.Report(&mebsuta.HandlerError{Component: "syslog", Operation: "connect", Err: fmt.Errorf("set keep-alive: %w", err)})
+			}
 		} else if err := tc.SetKeepAlivePeriod(3 * time.Minute); err != nil {
-			h.errorHandler.Report(&mebsuta.HandlerError{Component: "syslog", Operation: "connect", Err: fmt.Errorf("set keep-alive period: %w", err)})
+			if h.reportGate.Allow() {
+				h.errorHandler.Report(&mebsuta.HandlerError{Component: "syslog", Operation: "connect", Err: fmt.Errorf("set keep-alive period: %w", err)})
+			}
 		}
 	}
 	return conn, nil
@@ -392,13 +406,19 @@ func (h *Handler) reconnect() {
 
 	conn, err := h.dialLocked()
 	if err != nil {
-		h.errorHandler.Report(&mebsuta.HandlerError{Component: "syslog", Operation: "reconnect", Err: fmt.Errorf("reconnect failed: %w", err)})
+		// 限频上报（0.1.0-43）：断连期间每条消息都走到这里，1:1
+		// 上报曾实测放大为 1999 次回调/千条。
+		if h.reportGate.Allow() {
+			h.errorHandler.Report(&mebsuta.HandlerError{Component: "syslog", Operation: "reconnect", Err: fmt.Errorf("reconnect failed: %w", err)})
+		}
 		return
 	}
 
 	if h.conn != nil {
 		if closeErr := h.conn.Close(); closeErr != nil {
-			h.errorHandler.Report(&mebsuta.HandlerError{Component: "syslog", Operation: "reconnect", Err: fmt.Errorf("close old connection in reconnect: %w", closeErr)})
+			if h.reportGate.Allow() {
+				h.errorHandler.Report(&mebsuta.HandlerError{Component: "syslog", Operation: "reconnect", Err: fmt.Errorf("close old connection in reconnect: %w", closeErr)})
+			}
 		}
 	}
 	h.conn = conn
@@ -411,6 +431,15 @@ func (h *Handler) isConnected() bool {
 }
 
 func (h *Handler) write(p []byte) error {
+	// writeGate（测试接缝，生产恒 nil）在取锁之前：park 时不持有
+	// connMu，并发的 reconnect/disconnect 不被阻塞。
+	if h.writeGate != nil {
+		select {
+		case <-h.writeGate:
+		case <-h.ctx.Done():
+			return h.ctx.Err()
+		}
+	}
 	h.connMu.RLock()
 	defer h.connMu.RUnlock()
 	if h.conn == nil {
@@ -612,14 +641,32 @@ func (h *Handler) formatJSONMessage(entry logEntry, ts time.Time, priority int, 
 
 	jsonBytes, err := json.Marshal(logData)
 	if err != nil {
-		// 截断回显消息：marshal 失败的记录本身可能
-		// 任意大，无界的 %q 回显会把一条
-		// 坏记录变成数 MB 的 stderr 写。
+		// 逐属性隔离（0.1.0-43）：只替换编码失败的值，兄弟属性与
+		// envelope 保留——此前整帧替换 safeData，attributes 之外的
+		// 一切曾陪葬（实验复现：一条 chan 属性让 message 也消失）。
+		// 值级探测用 json.Marshal：环/不可编码类型的判定与整体编码
+		// 同一套，对环返回错误而非失控递归。
+		if m, ok := logData["attributes"].(map[string]any); ok {
+			for k, v := range m {
+				if _, merr := json.Marshal(v); merr != nil {
+					m[k] = "<unserializable: " + merr.Error() + ">"
+				}
+			}
+		}
+		jsonBytes, err = json.Marshal(logData)
+	}
+	if err != nil {
+		// 截断回显 + 限频（0.1.0-43）：marshal 失败的记录本身可能
+		// 任意大，无界的 %q 回显会把一条坏记录变成数 MB 的 stderr
+		// 写；损坏负载常成批出现，逐条 1:1 上报曾把一次突发放大为
+		// 上报风暴。
 		echo := entry.Message
 		if len(echo) > maxMarshalEchoBytes {
 			echo = textutil.TruncateUTF8(echo, maxMarshalEchoBytes)
 		}
-		h.errorHandler.Report(&mebsuta.HandlerError{Component: "syslog", Operation: "marshal", Err: fmt.Errorf("marshal log entry (msg=%q, level=%v): %w", echo, entry.Level, err)})
+		if h.reportGate.Allow() {
+			h.errorHandler.Report(&mebsuta.HandlerError{Component: "syslog", Operation: "marshal", Err: fmt.Errorf("marshal log entry (msg=%q, level=%v): %w", echo, entry.Level, err)})
+		}
 		safeData := map[string]any{
 			"time":       logData["time"],
 			"level":      logData["level"],
@@ -673,8 +720,13 @@ func truncateJSONPayload(logData map[string]any, maxBytes int) []byte {
 		if err == nil && len(data) <= maxBytes {
 			return data
 		}
-		// 编码失败或仍超预算：attributes 整体让位，消息减半。
+		// attributes 整体让位后先检查是否已放得下，再考虑砍消息——
+		// 此前无条件进入减半循环，多属性记录的 message 曾被不必要地
+		// 清空（0.1.0-43，2000 属性实验复现 message=""）。
 		logData["attributes"] = map[string]any{"_truncated": true}
+		if data, err = json.Marshal(logData); err == nil && len(data) <= maxBytes {
+			return data
+		}
 		if msg == "" {
 			// envelope 固定开销远小于 syslog 的 4KiB 帧预算，
 			// 消息清空后必然放得下——此分支为防御性兜底。
@@ -899,21 +951,38 @@ func collectSDParams(attr slog.Attr, prefix string, depth int, out *[]sdParam, s
 		*skipped++
 		return
 	}
+	if attr.Value.Kind() == slog.KindGroup {
+		// 组递归先于空键丢弃：顶层内联组 slog.Group("", "a", 1) 的
+		// 子键自命名，匿名层透传当前前缀——与 attrutil.FlattenAttr
+		// 同一语义（0.1.0-43 对齐）。
+		childPrefix := prefix
+		if attr.Key != "" {
+			childPrefix = attr.Key
+			if prefix != "" {
+				childPrefix = prefix + "." + attr.Key
+			}
+		}
+		for _, child := range attr.Value.Group() {
+			collectSDParams(child, childPrefix, depth+1, out, skipped)
+		}
+		return
+	}
+	// 空键叶子按清洁丢弃——嵌套空键此前渲染为带尾点的 "g." 垃圾
+	// PARAM-NAME（0.1.0-43 对齐 JSON 路径）。
+	if attr.Key == "" {
+		*skipped++
+		return
+	}
 	key := attr.Key
 	if prefix != "" {
 		key = prefix + "." + key
 	}
-	if attr.Value.Kind() == slog.KindGroup {
-		for _, child := range attr.Value.Group() {
-			collectSDParams(child, key, depth+1, out, skipped)
-		}
-		return
-	}
-	if key == "" {
-		*skipped++
-		return
-	}
-	*out = append(*out, sdParam{name: key, value: attr.Value.String()})
+	// SafeFormat 取代 Value.String()：%v/%+v 对自引用的 map/指针
+	// 结构没有环保护，一条带父指针的树节点曾让进程 fatal stack
+	// overflow（不可 recover，0.1.0-43 实验复现）。SafeFormat 对可
+	// 比较形态（map/slice/结构体/Stringer）与 fmt 输出一致，仅环与
+	// 超界渲染不同。
+	*out = append(*out, sdParam{name: key, value: textutil.SafeFormat(attr.Value.Any())})
 }
 
 // truncateSDValue 将已转义的 PARAM-VALUE 限制在 maxBytes 内，并保持 UTF-8

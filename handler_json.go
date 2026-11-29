@@ -249,17 +249,18 @@ func (h *contractJSONHandler) Handle(_ context.Context, r slog.Record) error {
 	if err := je.enc.Encode(entry); err != nil {
 		// NaNSafe 只净化顶层浮点；藏在嵌套 map 或结构体中的
 		// NaN/chan/func 仍会在此让编码失败。返回错误会静默丢弃整条
-		// 记录（slog.Logger 忽略 Handle 错误）——0.1.0-40 起先尝试
-		// 属性降级：attributes 整体替换为截断标记并携带编码失败原因，
-		// envelope（time/level/message 与已提升的审计字段）原样保留。
-		// 仅当该降级形态也不可编码时才落到最小回退记录。
+		// 记录（slog.Logger 忽略 Handle 错误）。0.1.0-40 起降级保
+		// envelope；0.1.0-43 起改为逐属性隔离：只替换编码失败的值，
+		// 兄弟属性保留——此前 attributes 整体清空，一条 chan 属性曾
+		// 把同记录的 user/id 全部抹掉（实验复现）。仅当隔离后仍不可
+		// 编码（不可达：标记与错误文本均为字符串）才落到最小回退
+		// 记录，回退携带原级别与已提升的审计契约字段(B6)。
 		je.buf.Reset()
-		entry.Attributes = map[string]any{"_truncated": true, "_marshal_error": err.Error()}
+		salvageAttributes(entry.Attributes)
+		entry.Attributes["_truncated"] = true
 		if encErr := je.enc.Encode(entry); encErr != nil {
 			je.buf.Reset()
-			// 回退记录携带原级别与已提升的审计契约字段(B6):AUDIT 记录
-			// 序列化失败时此前被降级为普通 ERROR 且丢掉 event_type/actor/
-			// success——合规消费方会漏掉这次审计事件。
+			entry.Attributes = map[string]any{"_truncated": true, "_marshal_error": err.Error()}
 			if encErr := je.enc.Encode(h.fallbackEntry(r, level, eventType, actor, success, err)); encErr != nil {
 				return err // 真正不可达：所有回退值都是字符串
 			}
@@ -274,7 +275,11 @@ func (h *contractJSONHandler) Handle(_ context.Context, r slog.Record) error {
 	// 保留——合规字段不因预算丢失。
 	// 减半循环吸收 JSON 转义膨胀：控制字符经 \u00XX 每字节可放大 6 倍，
 	// 按原始字节长截断不能保证编码后放得下。
-	if h.maxBytes > 0 && je.buf.Len()-1 > h.maxBytes {
+	//
+	// 0.1.0-43：预算判定改按整行（含换行）——FileConfig/StdoutConfig
+	// 的文档承诺"编码后的大小（字节，含换行）"，旧条件按内容长度
+	// 比较会让最终行比预算多出恰好 1 字节（换行）。
+	if h.maxBytes > 0 && je.buf.Len() > h.maxBytes {
 		entry.Source = ""
 		entry.Attributes = map[string]any{"_truncated": true}
 		for {
@@ -282,7 +287,7 @@ func (h *contractJSONHandler) Handle(_ context.Context, r slog.Record) error {
 			if err := je.enc.Encode(entry); err != nil {
 				return err // 不可达：标记 map 与纯字符串都是可编码值
 			}
-			if je.buf.Len()-1 <= h.maxBytes || entry.Message == "" {
+			if je.buf.Len() <= h.maxBytes || entry.Message == "" {
 				break
 			}
 			entry.Message = textutil.TruncateUTF8(entry.Message, len(entry.Message)/2)
@@ -327,6 +332,19 @@ func (h *contractJSONHandler) fallbackEntry(r slog.Record, level, eventType, act
 // 留出一半给其余内容。不可编码的值原样保留，由编码失败降级处理。
 func budgetAttrStrings(attributes map[string]any, maxBytes int) bool {
 	return attrutil.BudgetValues(attributes, maxBytes/2)
+}
+
+// salvageAttributes 就地把编码失败的属性值替换为不可序列化标记，
+// 兄弟属性原样保留。值级探测用 json.Marshal：它对环与不可编码类型
+// 的判定与整体编码同一套（环 → "encountered a cycle"，chan/func →
+// UnsupportedTypeError），且对环返回错误而非失控递归——这正是
+// encoding/json 与 fmt 的本质差别（fmt 对环是 fatal stack overflow）。
+func salvageAttributes(attributes map[string]any) {
+	for k, v := range attributes {
+		if _, err := json.Marshal(v); err != nil {
+			attributes[k] = "<unserializable: " + err.Error() + ">"
+		}
+	}
 }
 
 func (h *contractJSONHandler) WithAttrs(attrs []slog.Attr) slog.Handler {

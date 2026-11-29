@@ -34,11 +34,12 @@ type asyncRecord struct {
 // 不要包裹 syslog.Handler 或 database.Handler——它们自带异步机制。
 type AsyncHandler struct {
 	handlerCore
-	inner  slog.Handler
-	queue  *handlerkit.Queue[asyncRecord] // 有界缓冲：发送/关闭互斥、丢弃计数与上报限频都在 Queue 内
-	wg     sync.WaitGroup
-	ctx    context.Context
-	cancel context.CancelFunc
+	inner   slog.Handler
+	queue   *handlerkit.Queue[asyncRecord] // 有界缓冲：发送/关闭互斥、丢弃计数与上报限频都在 Queue 内
+	flushCh chan chan struct{}             // Flush 信号：drain 当前缓冲后应答（0.1.0-43 起 mebsuta.Flush 覆盖异步缓冲）
+	wg      sync.WaitGroup
+	ctx     context.Context
+	cancel  context.CancelFunc
 	// processErrors 统计内层 handler 的 Handle 失败次数；errGate
 	// 把它们的上报限制为每秒一次（见 shouldReportProcessError）。
 	processErrors atomic.Int64
@@ -90,6 +91,7 @@ func NewAsyncHandler(inner slog.Handler, cfg AsyncConfig) (slog.Handler, error) 
 		handlerCore:  newHandlerCore(),
 		inner:        inner,
 		queue:        handlerkit.NewQueue[asyncRecord](bufferSize, validated.ErrorTimeout, ctx, eh, "async"),
+		flushCh:      make(chan chan struct{}),
 		ctx:          ctx,
 		cancel:       cancel,
 		errorHandler: eh,
@@ -185,6 +187,7 @@ func (h *AsyncHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	return &asyncAttrsHandler{
 		AsyncHandler: h,
 		attrs:        attrs,
+		group:        "",
 	}
 }
 
@@ -228,17 +231,84 @@ func (h *AsyncHandler) unwrapHandler() slog.Handler {
 }
 
 // Dropped 返回因缓冲溢出、超时丢弃与关闭后写入而丢失的记录总数
-// （单一事实源是内部 Queue）。
+// （单一事实源是内部 Queue）。零值 Handler（未经 NewAsyncHandler
+// 构造）返回 0 而非 panic（U5，0.1.0-43 补齐）。
 func (h *AsyncHandler) Dropped() int64 {
+	if h.queue == nil {
+		return 0
+	}
 	return h.queue.Dropped()
+}
+
+// defaultAsyncFlushTimeout 用于 Flush 以 timeout <= 0 调用时（与
+// syslog/mbta 的缺省一致）。
+const defaultAsyncFlushTimeout = 5 * time.Second
+
+// Flush 阻塞到当前缓冲全部写出（不关闭）。mebsuta.Flush 的图遍历
+// 因此覆盖异步缓冲——此前它只识别 syslog/mbta 的 Flush，AsyncHandler
+// 里的未刷记录对统一 Flush 不可见（0.1.0-43，实验复现：50 条入队后
+// Flush 微秒级返回、下游收到 0 条）。已进入关闭流程时 no-op。
+//
+// 与 syslog 的 Flush 同语义：排空"已入队"的记录，flush 期间并发
+// 入队的记录不保证包含。
+func (h *AsyncHandler) Flush(timeout time.Duration) error {
+	if h.queue == nil || h.queue.Closing() {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = defaultAsyncFlushTimeout
+	}
+	done := make(chan struct{})
+	select {
+	case h.flushCh <- done:
+	case <-time.After(timeout):
+		return fmt.Errorf("mebsuta/async: flush timeout")
+	}
+	select {
+	case <-done:
+		return nil
+	case <-time.After(timeout):
+		return fmt.Errorf("mebsuta/async: flush timeout")
+	}
 }
 
 func (h *AsyncHandler) run() {
 	defer h.wg.Done()
-	for ar := range h.queue.Channel() {
-		r := slog.NewRecord(ar.Time, ar.Level, ar.Message, ar.PC)
-		r.AddAttrs(ar.Attrs...)
-		h.processRecord(ar, r)
+	for {
+		select {
+		case ar, ok := <-h.queue.Channel():
+			if !ok {
+				return
+			}
+			h.processSnapshot(ar)
+		case done := <-h.flushCh:
+			h.drainBufferForFlush(done)
+		}
+	}
+}
+
+// processSnapshot 重建 slog.Record 并分发（run 与 Flush 排空共用）。
+func (h *AsyncHandler) processSnapshot(ar asyncRecord) {
+	r := slog.NewRecord(ar.Time, ar.Level, ar.Message, ar.PC)
+	r.AddAttrs(ar.Attrs...)
+	h.processRecord(ar, r)
+}
+
+// drainBufferForFlush 排空当前缓冲后应答 Flush。channel 被关闭
+// （Close 已接管）时也应答——等待中的 Flush 不因并发 Close 挂死。
+func (h *AsyncHandler) drainBufferForFlush(done chan struct{}) {
+	for {
+		select {
+		case ar, ok := <-h.queue.Channel():
+			if !ok {
+				close(done)
+				return
+			}
+			h.processSnapshot(ar)
+		default:
+			close(done)
+			return
+		}
 	}
 }
 
@@ -285,10 +355,16 @@ func (h *AsyncHandler) handleInner(ar asyncRecord, r slog.Record) (err error) {
 	return ar.inner.Handle(ar.ctx, r)
 }
 
-// asyncAttrsHandler 让预设属性穿越异步边界得以保留。
+// asyncAttrsHandler 让预设属性穿越异步边界得以保留。group 记住本
+// 视图生效的 group 路径：WithAttrs 在其上继续叠加（新属性带前缀），
+// WithGroup 组合出新视图——此前 group 在此处断裂，链上更晚的
+// WithGroup 只作用于记录属性，预设与记录属性的前缀错位（0.1.0-43
+// 实验复现：WithGroup(a).WithAttrs(k).WithGroup(b) 的记录属性 x 曾
+// 输出为 b.x，slog 官方语义是 a.b.x）。
 type asyncAttrsHandler struct {
 	*AsyncHandler
 	attrs []slog.Attr
+	group string // 本视图生效的 group 路径（"" = 根）
 }
 
 func (h *asyncAttrsHandler) Handle(ctx context.Context, r slog.Record) error {
@@ -302,16 +378,25 @@ func (h *asyncAttrsHandler) Handle(ctx context.Context, r slog.Record) error {
 func (h *asyncAttrsHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	return &asyncAttrsHandler{
 		AsyncHandler: h.AsyncHandler,
-		attrs:        handlerkit.MergeAttrs(h.attrs, attrs, ""),
+		attrs:        handlerkit.MergeAttrs(h.attrs, attrs, h.group),
+		group:        h.group,
 	}
 }
 
 func (h *asyncAttrsHandler) WithGroup(name string) slog.Handler {
+	// slog：WithGroup("") 是 no-op——原样返回当前视图。
+	if name == "" {
+		return h
+	}
+	combined := name
+	if h.group != "" {
+		combined = h.group + "." + name
+	}
 	return &asyncGroupHandler{
 		AsyncHandler: h.AsyncHandler,
-		group:        name,
+		group:        combined,
 		attrs:        h.attrs,
-		groupInner:   h.inner.WithGroup(name),
+		groupInner:   h.inner.WithGroup(combined),
 	}
 }
 
@@ -340,6 +425,7 @@ func (h *asyncGroupHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	return &asyncAttrsHandler{
 		AsyncHandler: h.AsyncHandler,
 		attrs:        handlerkit.MergeAttrs(h.attrs, attrs, h.group),
+		group:        h.group,
 	}
 }
 

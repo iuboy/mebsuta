@@ -144,10 +144,27 @@ func flattenAttrTracked(out map[string]any, prefix string, attr slog.Attr, nan N
 		return
 	}
 	attr.Value = attr.Value.Resolve()
+	// 组递归先于空键丢弃：顶层内联组 slog.Group("", "a", 1) 是合法
+	// 形态（slog 官方 handler 输出其子键），此前被 key=="" 早退整体
+	// 丢弃（0.1.0-43，实验复现）。空组名的语义是"匿名层"：子键沿用
+	// 当前前缀。
+	if attr.Value.Kind() == slog.KindGroup {
+		childPrefix := prefix
+		if attr.Key != "" {
+			childPrefix = attr.Key
+			if prefix != "" {
+				childPrefix = prefix + "." + attr.Key
+			}
+		}
+		for _, child := range attr.Value.Group() {
+			flattenAttrTracked(out, childPrefix, child, nan, depth+1, truncated)
+		}
+		return
+	}
 	key := attr.Key
-	// 尽早拒绝空键——在拼接前缀之前——使非空前缀与空键的组合不会产生
-	// "prefix." 这类带尾点的键。这是输入清洁，不是截断事件：不通过
-	// truncated 标志报告。
+	// 尽早拒绝空键叶子——在拼接前缀之前——使非空前缀与空键的组合
+	// 不会产生 "prefix." 这类带尾点的键。这是输入清洁，不是截断
+	// 事件：不通过 truncated 标志报告。
 	if key == "" {
 		return
 	}
@@ -163,12 +180,6 @@ func flattenAttrTracked(out map[string]any, prefix string, attr slog.Attr, nan N
 	// 键与值同规则清洗（0.1.0-40）：NUL 键经 encoding/json 编码为
 	// \u0000 后同样被 jsonb 列拒收。
 	key = textutil.SanitizeText(key)
-	if attr.Value.Kind() == slog.KindGroup {
-		for _, child := range attr.Value.Group() {
-			flattenAttrTracked(out, key, child, nan, depth+1, truncated)
-		}
-		return
-	}
 	out[key] = SlogValueAny(attr.Value, nan)
 }
 

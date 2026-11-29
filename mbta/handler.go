@@ -22,6 +22,7 @@ import (
 
 	"github.com/iuboy/mebsuta"
 	"github.com/iuboy/mebsuta/internal/handlerkit"
+	"github.com/iuboy/mebsuta/internal/textutil"
 )
 
 const (
@@ -753,18 +754,28 @@ func recordToSignal(r slog.Record) (*core.SignalRecord, attrStats) {
 // 未解析的值会把底层结构体泄漏进编码器，
 // 经 fmt 渲染成 Go 内部表示（或指针地址）。
 func flattenAttr(out map[string]any, prefix string, attr slog.Attr, depth int, stats *attrStats) {
-	key := attr.Key
-	if prefix != "" {
-		key = prefix + "." + attr.Key
-	}
 	v := attr.Value.Resolve()
 	if v.Kind() == slog.KindGroup {
 		if depth >= maxAttrDepth {
 			// 与旧 attrValue 对超深值使用的标记相同，
-			// 下游可区分“嵌套超限”与
+			// 下游可区分"嵌套超限"与
 			// 缺值。
+			key := attr.Key
+			if prefix != "" {
+				key = prefix + "." + key
+			}
 			setAttrLeaf(out, key, "<max-depth>", stats)
 			return
+		}
+		// 空组名是"匿名层"：子键沿用当前前缀（与 attrutil.FlattenAttr
+		// 同一语义，0.1.0-43 对齐——此前空组名与非空前缀组合曾产出
+		// "prefix." 尾点前缀）。
+		childPrefix := prefix
+		if attr.Key != "" {
+			childPrefix = attr.Key
+			if prefix != "" {
+				childPrefix = prefix + "." + attr.Key
+			}
 		}
 		for _, a := range v.Group() {
 			if a.Key == "" {
@@ -772,15 +783,23 @@ func flattenAttr(out map[string]any, prefix string, attr slog.Attr, depth int, s
 				// "prefix." 这类尾点键。
 				continue
 			}
-			flattenAttr(out, key, a, depth+1, stats)
+			flattenAttr(out, childPrefix, a, depth+1, stats)
 		}
 		return
+	}
+	// 空键叶子按清洁丢弃（与 attrutil.FlattenAttr 同语义，0.1.0-43）
+	// ——此前落成 "" 键的属性条目。
+	if attr.Key == "" {
+		stats.droppedAttrs++
+		return
+	}
+	key := attr.Key
+	if prefix != "" {
+		key = prefix + "." + attr.Key
 	}
 	setAttrLeaf(out, key, attrValue(v), stats)
 }
 
-// attrValue 将已解析、非组的 slog.Value 转换为其标量
-// Go 值（原先内联在 attrValue 中的叶子转换）。
 // attrValue 将已解析、非组的 slog.Value 转换为 mbta-go 能原生编码的
 // Go 值（0.1.0-41）。mbta-go 的 anyToProtoValue 只对 string/int/int64/
 // float64/bool/[]byte 有原生分支，其余类型一律 fmt.Sprintf("%v")——
@@ -794,8 +813,16 @@ func flattenAttr(out map[string]any, prefix string, attr slog.Attr, depth int, s
 //   - 超过 MaxInt64 的 uint64 → 十进制文本（mbta-go 自身也如此回退）
 //   - map/切片等复合值 → JSON 文本（可被下游解析，而非 %v 的 Go 内部表示）
 //     ——mbta-go 的属性值模型没有 map/数组表示。
+//
+// 0.1.0-43：字符串与 JSON 文本经 SanitizeText 净化（NUL/非法 UTF-8 →
+// U+FFFD，与 database/syslog 管线同规则——proto string 此前原样透传
+// 脏值）；不可编码值的回退由 %v 改为 textutil.SafeFormat——fmt 对
+// 自引用的 map/指针结构没有环保护，一条带父指针的树节点曾让进程
+// fatal stack overflow（不可 recover，实验复现）。
 func attrValue(v slog.Value) any {
 	switch v.Kind() {
+	case slog.KindString:
+		return textutil.SanitizeText(v.String())
 	case slog.KindTime:
 		return v.Time().Format(time.RFC3339Nano)
 	case slog.KindDuration:
@@ -810,18 +837,20 @@ func attrValue(v slog.Value) any {
 		case time.Duration:
 			return x.Nanoseconds()
 		case error:
-			return x.Error()
+			return textutil.SanitizeText(x.Error())
 		case []byte:
-			return string(x)
-		case string, bool, int, int64, float64, int32, uint64, uint32:
+			return textutil.SanitizeText(string(x))
+		case string:
+			return textutil.SanitizeText(x)
+		case bool, int, int64, float64, int32, uint64, uint32:
 			return x // mbta-go 有原生分支
 		}
 		// 复合值（map、切片、结构体）：序列化为 JSON 文本。不可编码
-		// 的值（chan/func/循环引用）回退到 %v，不丢键。
+		// 的值（chan/func/循环引用）回退到环安全的有界文本，不丢键。
 		if b, err := json.Marshal(a); err == nil {
-			return string(b)
+			return textutil.SanitizeText(string(b))
 		}
-		return fmt.Sprintf("%v", a)
+		return textutil.SafeFormat(a)
 	}
 	return v.Any()
 }

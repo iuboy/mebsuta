@@ -30,7 +30,7 @@ go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 | Size-based rotation creates backups and a fresh active file | P1 | `filerotate.TestWriter_SizeRotation` | covered | 活跃文件权限必须保持受限 |
 | Rotation failure cooldown (persistent failure stays bounded) | P1 | `filerotate.TestWriter_RotationFailureCooldown` | covered | 0.1.0-40：冷却窗内跳过重试 |
 | Residual compression skips when `.gz` exists | P2 | `filerotate.TestCompressResidual_SkipsWhenGzExists` | covered | 0.1.0-40：守卫经 root.Stat |
-| Backup retention by count | P1 | `filerotate.TestWriter_MaxBackups` | covered | |
+| Backup retention by count | P1 | `filerotate.TestWriter_LogicalBackupCount` | covered | |
 | Gzip compression of rotated logs | P1 | `filerotate.TestWriter_Compress`, `filerotate.TestCompressResidual` | covered | 使用临时文件后 rename |
 | Close is idempotent | P0 | `TestFileHandler_Close` | covered | 适用于所有 closeable handler |
 | Writes after close do not panic | P0 | `TestFileHandler_Close` | covered | 适用于所有 closeable handler |
@@ -42,7 +42,7 @@ go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 | Writes after close return error and count as dropped | P0 | `database.TestHandler_HandleAfterClosedReturnsError`, async group 路径（handler_async_test.go），syslog/mbta 关闭后写入测试 | covered | 0.1.0-26 统一契约；File 侧写入失败经 `Dropped()` 计数 |
 | Multi handler isolates failures and panics | P0 | `TestSafeMultiHandler_PanicRecovery` | covered | 子 handler 失败不影响其他输出 |
 | Multi handler does not cause data races | P0 | `TestSafeMultiHandler_AllEnabled` (with race detector) | covered | `-race` 验证 |
-| Syslog RFC formatting | P2 | `TestSyslogHandler_*`（RFC3164/RFC5424 表驱动）、`TestHandler_JSONInMessage_PromotesAuditFields` | covered | 0.1.0-40：JSON-in-message 提升审计字段、预算保 envelope |
+| Syslog RFC formatting | P2 | `TestFormatMessage_RFC3164`、`TestFormatMessage_RFC5424Default`（表驱动）、`TestHandler_JSONInMessage_PromotesAuditFields` | covered | 0.1.0-40：JSON-in-message 提升审计字段、预算保 envelope |
 | Syslog UTF-8 sanitization and truncation | P0 | `TestSafeMessageForLog`, `TestCleanHostname`, `TestEscapeSDValue_UnicodeLineBreaks` | covered | 避免 invalid UTF-8；SD-PARAM 与 MSG 同一行终止集合 |
 | Syslog JSON payload budget keeps the envelope | P0 | `TestTruncateJSONPayload_KeepsEnvelope`, `TestTruncateJSONPayload_EscapeSafe` | covered | 0.1.0-40 取代事后文本切割 |
 | Database table name validation | P0 | config tests in `config_test.go` | covered | 防止 SQL 注入 |

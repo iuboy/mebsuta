@@ -4,7 +4,33 @@
 旧世系（v0.1.0–v0.8.0 及 monorepo 时代）无兼容关系，迁移说明见 CHANGELOG
 末尾的历史记录。
 
-## 当前破坏性变更迁移（v0.1.0-21…41）
+## 当前破坏性变更迁移（v0.1.0-21…43）
+
+### v0.1.0-43：深度分析修复
+- **NUL 可见替换**：`textutil.SanitizeText` 与全部净化管线把 NUL 从
+  静默剥除改为替换 U+FFFD（`a\x00b` 落库/落盘为 `a�b`）。按
+  "NUL 被删除"假设做内容比对的下游需同步——替换形态可审计、可grep。
+- **JSON 大小预算含换行**：`StdoutConfig/FileConfig.MaxRecordBytes`
+  的判定改为整行（含换行）≤ 预算，对齐文档承诺。预算设得极紧的部署
+  会看到截断提前 1 字节发生。
+- **不可编码属性逐属性隔离**：JSON/syslog JSON/database 中编码失败
+  的值替换为 `"<unserializable: 原因>"` 标记（此前整组属性清空）；
+  解析这些输出的下游应把该标记视为"该值不可序列化"，其余键照常可信。
+- **database 拨号上界 10s**：`OpenGorm` 共用路径默认 10s 超时（DSN
+  自带 `connect_timeout` 时不叠加）——不可达主机此前按 OS TCP 超时
+  （实测 75s）才失败。
+- **AsyncHandler 新增 `Flush(timeout)`**：`mebsuta.Flush` 现在覆盖
+  异步缓冲（此前异步未刷记录对统一 Flush 不可见）。语义为"排空已
+  入队"，与 syslog 一致。
+- **stdout 写失败可观测**：断管/磁盘满现在限频上报 ErrorHandler 并
+  计入 `Dropped()`（此前完全静默）。无 ErrorHandler 定制的部署行为
+  不变（默认写 stderr）。
+- **syslog 重连/marshal 上报限频**：断连期间上报从逐条 1:1 收敛为
+  每秒至多一次；以逐条上报计数做告警的运维面板需改用 `Dropped()`
+  计数器。
+- **内联组/空组名/空键语义对齐 slog 官方 handler**：
+  `slog.Group("", …)` 的子键此前被静默丢弃，现在保留；嵌套空键叶子
+  仍清洁丢弃且不再产生 `g.` 尾点键。
 
 ### v0.1.0-41：回归检查补查
 - mbta 属性形态对齐其它 sink：`time.Duration` → int64 纳秒、`time.Time`

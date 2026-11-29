@@ -70,7 +70,8 @@ type Config struct {
 	//
 	// 没有该上界，积压（BatchSize*10 条无界大小）可因单条
 	// 超大属性膨胀到数百 GB 常驻内存。0 → DefaultMaxRecordBytes；
-	// Validate 会把超过 MaxRecordBytesCap 的值钳制。
+	// 负值与超过 MaxRecordBytesCap 的值被 Validate 拒绝
+	//（0.1.0-40 起钳制改为 fail-fast）。
 	MaxRecordBytes int
 	// ErrorTimeout 限制 Error 及以上级别的记录在积压 channel
 	// 满时阻塞调用方 goroutine 的时长，超过即丢弃

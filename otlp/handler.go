@@ -18,13 +18,12 @@
 //	)
 //
 // trace 关联是原生的：logs SDK 从发出 slog 调用所传入的 context 填充每条
-// 记录的 TraceID/SpanID，因此在 span 内打日志（mebsuta.StartSpan 或任意
-// otel tracer）无需任何 extractor 即可关联日志与 trace。
+// 记录的 TraceID/SpanID，因此在 span 内打日志（telemetry 的 StartSpan
+// 或任意 otel tracer）无需任何 extractor 即可关联日志与 trace。
 package otlp
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"math"
 	"strconv"
@@ -32,6 +31,7 @@ import (
 
 	"github.com/iuboy/mebsuta"
 	"github.com/iuboy/mebsuta/internal/handlerkit"
+	"github.com/iuboy/mebsuta/internal/textutil"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
@@ -197,7 +197,13 @@ func toOTelAttrs(prefix string, a slog.Attr) []attribute.KeyValue {
 // OTel 属性，把本应 REDACTED 的敏感值以 "%v" 泄漏给下游，实验复现）。
 // Resolve 对 LogValuer 链逐层求值；自引用（Resolve 后仍是 LogValuer）
 // 渲染为标记占位而非内部表示。error 值呈现其消息而非结构体；
-// []byte 按 UTF-8 字符串呈现（与 database/syslog 管线一致）。
+// []byte 按 UTF-8 字符串呈现（有意与 JSON/database 契约的 base64
+// 不同——OTel 侧保留原始字节的可读性；二进制载荷两侧都是有损形态）。
+//
+// 0.1.0-43：复合载荷的字符串化经 textutil.SafeFormat——fmt %v 对
+// 自引用的 map/指针结构没有环保护，一条带父指针的树节点曾让进程
+// fatal stack overflow（不可 recover，实验复现）。可比较形态
+// （map/slice/Stringer）与 %v 输出一致，仅环与超界渲染不同。
 func toOTelValue(v slog.Value) attribute.Value {
 	if v.Kind() == slog.KindLogValuer {
 		v = v.Resolve()
@@ -233,6 +239,6 @@ func toOTelValue(v slog.Value) attribute.Value {
 		}
 		fallthrough
 	default: // map、切片等复合载荷：OTel 无对应种类，字符串化保留信息
-		return attribute.StringValue(fmt.Sprintf("%v", v.Any()))
+		return attribute.StringValue(textutil.SafeFormat(v.Any()))
 	}
 }

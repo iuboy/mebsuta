@@ -8,7 +8,7 @@
 解析到旧世系（v0.8.0），必须显式钉版本：
 
 ```bash
-go get github.com/iuboy/mebsuta@v0.1.0-40
+go get github.com/iuboy/mebsuta@v0.1.0-43
 ```
 
 可用版本见 [CHANGELOG](CHANGELOG.md)；标签列表以
@@ -96,14 +96,17 @@ stdout handler 直接写 fd 1。当读取端提前退出时（例如 `myapp | gr
 grep 命中后关闭管道），写入会收到 SIGPIPE——Go 对 fd 1/2 的默认行为是**不忽略
 该信号，进程直接终止**。这在交互式 shell 里常被误判为程序崩溃。生产环境建议
 使用 `UseFile`（文件输出），或确保管道消费端读完全部输出（如 `grep` 后接
-`|| true` 的场景改用重定向到文件）。
+`|| true` 的场景改用重定向到文件）。0.1.0-43 起，写入失败还会经
+ErrorHandler 限频上报（每秒至多一次）并计入 `Dropped()`——断管/磁盘满
+不再是完全不可见的静默丢失。
 
 ### 异步缓冲
 
 `AsyncConfig.BufferSize` 有上限 `mebsuta.MaxAsyncBufferSize`（10000，与
 syslog/database 的积压上限对齐）：channel 在构造期一次性分配，超限值是构造期
-OOM 面。`New(UseAsync(...))` 对超限配置返回 `*ConfigError`；直接调用
-`WithAsync` 时上报错误并钳制到上限。
+OOM 面。无论经 `New(UseAsync(...))` 还是直接调用
+`mebsuta.NewAsyncHandler(inner, cfg)`，超限配置都以 `*ConfigError` 拒绝
+（0.1.0-40 起钳制改为 fail-fast；`WithAsync` 兼容包装已随 0.1.0-40 删除）。
 
 ## 装饰器
 
@@ -190,7 +193,7 @@ mebsuta.WithErrorHandler(func(he *mebsuta.HandlerError) {
 })
 ```
 
-- `DefaultErrorHandler` — 写入 stderr
+- `DefaultErrorHandler()` — 写入 stderr
 - `SilentErrorHandler()` — 丢弃所有内部错误
 
 ## 审计日志
@@ -353,7 +356,7 @@ defer tel.Shutdown(ctx)
 | 能力 | 方式 |
 |------|------|
 | **日志级别** | 构造期 `Config.Level` 传 `mebsuta.NewLevelVar(...)`（全部 handler 的 Level 均为 `slog.Leveler`，std 库原子热调）；运行时 `applied, skipped, err := mebsuta.SetLevel(logger.Handler(), level)`——walk 遍历 handler 图（与 `SetFileMaxAge` 同款），固定级别 handler 进 `skipped` 诚实面 |
-| 保留窗 | `mebsuta.SetFileMaxAge(logger, days)` |
+| 保留窗 | `mebsuta.SetFileMaxAge(logger.Handler(), days)`——首参是 handler 而非 logger（0.1.0-26 起） |
 | ErrorHandler | `atomic.Pointer` 带锁热换 |
 
 不可热调（边界）：采样率（SDK sampler 构造期固定）、异步/批量参数

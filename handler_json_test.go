@@ -476,14 +476,18 @@ func TestContractJSONHandler_TruncationMarkerOnDepth(t *testing.T) {
 // TestContractJSONHandler_NestedUnserializableFallback is the regression test
 // for the silent record loss: a NaN (or chan/func) nested inside a map attr
 // fails json.Marshal, and Handle must not return the error (slog discards
-// it — the record would vanish). 0.1.0-40 起第一级降级保留 envelope：
-// attributes 整体替换为截断标记并携带编码失败原因，消息与级别原样；
-// 最小回退记录仅在该形态也不可编码时使用。
+// it — the record would vanish). 0.1.0-40 起第一级降级保留 envelope；
+// 0.1.0-43 起改为逐属性隔离：只有编码失败的值被替换为不可序列化
+// 标记，兄弟属性保留——此前 attributes 整体清空，一条坏属性曾抹掉
+// 同记录的全部现场。
 func TestContractJSONHandler_NestedUnserializableFallback(t *testing.T) {
 	h, buf := newJSONHandler(t)
 
 	r := slog.NewRecord(time.Now(), slog.LevelInfo, "IMPORTANT audit message", 0)
-	r.AddAttrs(slog.Any("nested", map[string]any{"ratio": math.NaN()}))
+	r.AddAttrs(
+		slog.Any("nested", map[string]any{"ratio": math.NaN()}),
+		slog.String("user", "u-42"), // 兄弟属性：必须幸存
+	)
 	require.NoError(t, h.Handle(context.Background(), r), "Handle returned error instead of degrading")
 
 	out := buf.String()
@@ -492,8 +496,9 @@ func TestContractJSONHandler_NestedUnserializableFallback(t *testing.T) {
 	require.Equal(t, "INFO", parsed["level"], "degraded record keeps original level")
 	require.Equal(t, "IMPORTANT audit message", parsed["message"], "degraded record keeps the original message")
 	attrs := parsed["attributes"].(map[string]any)
-	require.Equal(t, true, attrs["_truncated"], "attributes replaced by the truncation marker")
-	require.Contains(t, attrs["_marshal_error"], "NaN", "marshal cause recorded in attributes")
+	require.Equal(t, true, attrs["_truncated"], "attributes marked truncated")
+	require.Equal(t, "u-42", attrs["user"], "sibling attribute must survive the isolation")
+	require.Contains(t, attrs["nested"], "<unserializable:", "unserializable value replaced by a marker")
 }
 
 // TestContractJSONHandler_AuditFallbackKeepsAuditFields:序列化失败的
@@ -519,7 +524,7 @@ func TestContractJSONHandler_AuditFallbackKeepsAuditFields(t *testing.T) {
 	require.Equal(t, "user:42", parsed["actor"], "promoted actor survives the fallback")
 	require.Equal(t, true, parsed["success"], "promoted success survives the fallback")
 	attrs := parsed["attributes"].(map[string]any)
-	require.Contains(t, attrs["_marshal_error"], "NaN", "marshal cause recorded")
+	require.Contains(t, attrs["nested"], "<unserializable:", "unserializable value replaced by a marker")
 }
 
 // =============================================================================
