@@ -80,6 +80,20 @@ go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
 No open P0 coverage gaps are currently tracked.
 
+## 测试基础设施约定（0.1.0-42）
+
+- **失败不降级**：环境故障（拨号失败、端口耗尽）是失败，不是跳过。
+  `t.Skip`/`t.Logf + return` 会让回归在 CI 上间歇性地从未运行，且输出
+  里混在 `ok` 中看不出来。对已知的瞬时故障用带重试的构造
+  （mbta/syslog 的 `dialOrFail`），重试耗尽才失败。
+- **等待要可控**：需要把 worker 停在某个状态时，用可注入的闸门
+  （mbta 的 `retryGate`）而不是秒级超时 + 固定 `sleep`。固定 sleep
+  在负载下会漂移，且让测试变慢。
+- **离线优先**：不碰连接的代码路径用离线夹具（mbta 的
+  `newOfflineHandler`），不跑 QUIC 握手。
+- **注入点不得改变生产语义**：注入字段保持未导出、构造函数不设置，
+  并用测试钉住默认行为（`TestRetryAfter_ProductionDefaultIsRealTimer`）。
+
 ## Adding New Behavior
 
 当添加新功能时：

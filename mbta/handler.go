@@ -99,6 +99,24 @@ type Handler struct {
 	// 计为丢弃记录。终态 RESULT 到达后
 	// 条目即被移除。
 	batchSizes sync.Map
+	// retryAfter 是 sendBatch 两次重试之间等待 d 的唯一入口
+	// （0.1.0-42）。生产恒为 timerAfter（真实定时器）；未导出，只有
+	// 同包测试能替换——测试需要一个可由测试显式放行的闸门，才能
+	// 确定性地把 worker 停在"重试休眠中"并观察并发行为。此前测试
+	// 只能靠秒级 RetryDelay 把 worker 真的卡住，三个用例占该包 95%
+	// 的耗时。零值 Handler（未经 NewHandler）回落到 timerAfter。
+	retryAfter func(d time.Duration) <-chan time.Time
+}
+
+// timerAfter 是 retryAfter 的生产实现。
+func timerAfter(d time.Duration) <-chan time.Time { return time.After(d) }
+
+// after 返回生效的等待函数，零值 Handler 安全。
+func (h *Handler) after(d time.Duration) <-chan time.Time {
+	if h.retryAfter != nil {
+		return h.retryAfter(d)
+	}
+	return timerAfter(d)
 }
 
 // NewHandler 创建连接到 cfg 所指定 forwarder 的 Handler。
@@ -502,7 +520,7 @@ func (h *Handler) sendBatch(records []*core.SignalRecord) {
 				h.tryReconnect()
 			}
 			select {
-			case <-time.After(h.cfg.RetryDelay):
+			case <-h.after(h.cfg.RetryDelay):
 			case <-h.ctx.Done():
 				h.queue.NoteDrop(int64(len(valid)), &mebsuta.HandlerError{Component: "mbta", Operation: "send_batch", Err: fmt.Errorf("handler stopped, %d records dropped", len(valid))})
 				return

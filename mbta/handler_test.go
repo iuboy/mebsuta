@@ -363,9 +363,9 @@ func newLiveHandler(t *testing.T, sink *countingSink, mutate func(*Config)) *Han
 		mutate(&cfg)
 	}
 	h, err := NewHandler(cfg)
-	if err != nil {
-		t.Skipf("in-process server setup failed: %v", err)
-	}
+	// 0.1.0-42：构造失败是失败，不是跳过。此前 t.Skipf 把环境故障
+	// （端口耗尽、证书写失败）降级成 Skip，混在 ok 里，CI 上看不出来。
+	require.NoError(t, err, "in-process server setup failed")
 	t.Cleanup(func() { _ = h.Close() })
 	return h
 }
@@ -453,18 +453,25 @@ func TestHandleAfterCloseCountsDropped(t *testing.T) {
 // #8 双 Close 等待第一次排空
 // ---------------------------------------------------------------------------
 
-// TestCloseTwiceWaitsForDrain：第二次 Close 必须等待第一次的
-// 排空结束而非立即返回。先杀掉客户端让排空确定性变慢：
-// 此后每次发送立即失败并返回 "not connected"，重试循环烧完
-// MaxRetries × RetryDelay 才放弃（禁用 Reconnect，循环无法自愈会话）。
+// TestCloseTwiceWaitsForDrain：并发的第二个 Close 必须等第一个 Close 的
+// 排空结束再返回（"缓冲已刷新"的保证对两个调用方都成立），且两次 Close
+// 都收敛为 nil。
+//
+// 0.1.0-42 起用 retryGate 确定性地验证"等待"本身：先杀掉客户端，等
+// worker 确实停在重试休眠（排空尚未结束），再启动两个 Close——放行前
+// 第二个 Close 不得返回。此前的版本靠 RetryDelay=400ms × 4 让排空
+// "恰好"耗时约 1.6s，再固定 sleep(100ms) 赌第一个 Close 已接管；且
+// fill 阶段 10 条记录在 BatchSize=100 下根本不会提前上线，所谓"排空"
+// 从未被真正观察到，断言只覆盖了"两次 Close 都返回 nil"。
 func TestCloseTwiceWaitsForDrain(t *testing.T) {
 	sink := &countingSink{}
 	h := newLiveHandler(t, sink, func(c *Config) {
 		c.CloseTimeout = 5 * time.Second
 		c.MaxRetries = 4
-		c.RetryDelay = 400 * time.Millisecond
+		c.RetryDelay = 30 * time.Second // 名义值（上限内）：实际休眠由 retryGate 控制
 		c.Reconnect = mebsuta.Ptr(false)
 	})
+	gate := newRetryGate(t, h)
 
 	logger := slog.New(h)
 	const n = 10
@@ -472,25 +479,39 @@ func TestCloseTwiceWaitsForDrain(t *testing.T) {
 		logger.Info("drain me")
 	}
 
-	// 掐断线路：SendBatch 立即失败，Close 排空恰好耗时
-	// MaxRetries × RetryDelay（约 1.6s）。
+	// 掐断线路：SendBatch 立即失败并进入重试休眠，闸门把 worker 停在
+	// "排空中"——第一个 Close 由此真的进入有界排空等待。
 	require.NoError(t, h.conn.Load().client.Close(), "client close")
+	// 记录此刻只是入队（FlushPeriod=60s、BatchSize=100 都不会自动触发
+	// 发送）：显式 Flush 让 worker 取走这批并撞上死掉的连接。
+	// Flush 本身要等 worker 的 flushCh 应答，而 worker 会卡在重试里——
+	// 所以在 goroutine 里调用，不阻塞下面的等待。
+	flushed := make(chan error, 1)
+	go func() { flushed <- h.Flush(5 * time.Second) }()
+	gate.waitEntered(t, 1)
 
 	firstErr := make(chan error, 1)
 	go func() { firstErr <- h.Close() }()
-	time.Sleep(100 * time.Millisecond) // 让第一个 Close 接管排空
+	// 第一个 Close 已接管排空（closing 置位）——确定性地可观察。
+	require.Eventually(t, h.closing.Load, 2*time.Second, time.Millisecond,
+		"first Close must take over the drain")
 
 	secondErr := make(chan error, 1)
 	go func() { secondErr <- h.Close() }()
+	// 排空尚未结束：第二个 Close 不得提前返回。
+	select {
+	case err := <-secondErr:
+		t.Fatalf("second Close returned (%v) before the first drain finished", err)
+	case <-time.After(150 * time.Millisecond):
+	}
 
-	// 0.1.0-26 起改为语义断言:两个 Close 都幂等收敛、fill 的记录
-	// 账目守恒(已上线计入 delivered,未上线计入 Dropped,不凭空消失)。
-	// 此前的"第二个 Close 必须阻塞 400ms"依赖 fill 阶段不上线的时序
-	// (BatchSize=1 时 10 条早已上线,排空为空,Close 快速完成是正确
-	// 行为),race 下本来就漂移。
+	gate.sleepNow() // 放行：排空继续，两个 Close 收敛
+
+	// 语义断言:两个 Close 都幂等收敛、fill 的记录账目守恒(已上线计入
+	// delivered,未上线计入 Dropped,不凭空消失)。
 	require.NoError(t, <-firstErr, "first Close")
 	require.NoError(t, <-secondErr, "second Close (idempotent)")
-	require.True(t, waitFor(t, 8*time.Second, func() bool {
+	require.True(t, waitFor(t, 5*time.Second, func() bool {
 		return sink.count.Load()+h.Dropped() >= n
 	}),
 		"delivered=%d dropped=%d: records must be accounted, not lost", sink.count.Load(), h.Dropped())
@@ -537,9 +558,7 @@ func TestOnResultReceivesRejection(t *testing.T) {
 		},
 	}
 	h, err := NewHandler(cfg)
-	if err != nil {
-		t.Skipf("in-process server setup failed: %v", err)
-	}
+	require.NoError(t, err, "in-process server setup failed") // 0.1.0-42：不再降级为 Skip
 	defer func() { _ = h.Close() }()
 
 	// 比服务端入口事件上限多一条记录：写线
@@ -682,9 +701,7 @@ func TestHandler_CloseFlushesBuffer(t *testing.T) {
 		MaxRetries:   2,
 		RetryDelay:   100 * time.Millisecond,
 	})
-	if err != nil {
-		t.Skipf("in-process server setup failed: %v", err)
-	}
+	require.NoError(t, err, "in-process server setup failed") // 0.1.0-42：不再降级为 Skip
 
 	logger := slog.New(h)
 	const n = 5
@@ -812,8 +829,9 @@ func TestHandler_ReconnectReplacesSingleUseClient(t *testing.T) {
 // 批次必须被计数(B4)。此前每个 RESULT 都 LoadAndDelete,中间态把
 // 大小取走,终态看到 0,释放批次从不计数。
 func TestHandleResult_ReleasedAfterAcceptedCounts(t *testing.T) {
-	sink := &countingSink{}
-	h := newLiveHandler(t, sink, nil)
+	// 纯记账逻辑，不碰连接：用离线 handler，不走 QUIC 握手（0.1.0-42：
+	// 此前用 newLiveHandler，一个只调两次 handleResult 的用例耗时 ~2s）。
+	h := newOfflineHandler(t, nil)
 
 	h.trackBatchSize(7, 3)
 	h.pendingResults.Store(7, struct{}{})
@@ -823,33 +841,37 @@ func TestHandleResult_ReleasedAfterAcceptedCounts(t *testing.T) {
 	require.Equal(t, int64(3), h.Dropped(), "released batch counted at the terminal result")
 }
 
-// TestSafeSend_ReportAfterUnlock:丢弃上报必须发生在 sendMu 之外
-// (B11)——此前持读锁直接调用户 ErrorHandler,回调里重入 Close 取
-// 写锁即死锁。
+// TestSafeSend_ReportsDropOnFullBuffer:缓冲满时 Error 记录的丢弃必须经
+// ErrorHandler 上报并计入 Dropped——上报不持宿主锁(B11:此前持读锁直接
+// 调用户 ErrorHandler,回调里重入 Close 取写锁即死锁;0.1.0-32 起上报
+// 由 Queue 内化,"上报不持宿主锁"结构性成立)。
 func TestSafeSend_ReportsDropOnFullBuffer(t *testing.T) {
 	sink := &countingSink{}
 	h := newLiveHandler(t, sink, func(c *Config) {
 		c.BufferSize = 1
 		c.ErrorTimeout = 50 * time.Millisecond
 		c.MaxRetries = 3
-		c.RetryDelay = 2 * time.Second // 让 processQueue 卡进重试休眠
+		c.RetryDelay = 30 * time.Second // 名义值（上限内）：实际休眠由 retryGate 控制
 		c.Reconnect = mebsuta.Ptr(false)
 		c.BatchSize = 1
 	})
+	gate := newRetryGate(t, h)
 
 	var reports atomic.Int32
 	h.SetErrorHandler(func(*mebsuta.HandlerError) { reports.Add(1) })
 
 	// 确定性占住唯一缓冲槽位:关闭 client(single-use 态)后,fill 被
-	// processQueue 取走并卡进 sendBatch 的重试休眠(Reconnect=false,
-	// 每次 2s)——消费停住,fill 稳占槽位。trigger 的 Error 阻塞发送
-	// 撞缓冲满超时,丢弃上报由 Queue 内化(0.1.0-32:B11 的"上报不持
-	// 宿主锁"结构性成立——宿主不再持有发送锁)。
+	// processQueue 取走、发送失败并进入重试休眠——闸门把 worker 停在
+	// 那里,消费停住,fill 稳占槽位。trigger 的 Error 阻塞发送撞缓冲满
+	// 超时,丢弃上报由 Queue 内化。
+	// 0.1.0-42:此前靠 RetryDelay=2s 让 worker 真的卡住,再固定
+	// sleep(100ms) 赌它已进入休眠——负载下 worker 没到位时,下面"占住
+	// 唯一槽位"的 Send 必败。
 	require.NoError(t, h.conn.Load().client.Close(), "force single-use client")
 	require.NoError(t, h.Handle(context.Background(), newRecord(slog.LevelInfo, "fill")))
-	time.Sleep(100 * time.Millisecond) // 让 processQueue 进入 sendBatch 重试
+	gate.waitEntered(t, 1) // worker 已确定停在重试休眠中
 	sig, _ := recordToSignal(newRecord(slog.LevelInfo, "slot"))
-	require.NoError(t, h.queue.Send(sig, false, "Info")) // 占住唯一槽位(此刻无人消费)
+	require.NoError(t, h.queue.Send(sig, false, "Info"), "occupy the only slot (consumer is parked)")
 
 	require.Error(t, h.Handle(context.Background(), newRecord(slog.LevelError, "trigger")),
 		"Error record dropped on full buffer returns the send error")

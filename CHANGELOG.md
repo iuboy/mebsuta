@@ -12,6 +12,44 @@
 版本号已被占用即视为重复：rev 向后延续至下一个未占用值，已发布版本号永不
 重用或覆盖。
 
+## [0.1.0-42] - 2026-11-29
+
+### Changed — 测试基础设施：定时器可注入，回归不再被跳过
+
+纯测试侧改动，生产行为不变（唯一的生产代码改动是 mbta Handler 新增
+一个未导出的 `retryAfter` 函数字段，`NewHandler` 不设置它，等待仍走
+真实定时器——由 `TestRetryAfter_ProductionDefaultIsRealTimer` 钉住）。
+
+- **mbta 重试休眠可注入**：`sendBatch` 两次重试之间的等待此前是裸
+  `time.After`，测试只能用秒级 `RetryDelay` 把 worker 真的卡住，再用
+  固定 `sleep` 赌它已到位。新增未导出字段 `Handler.retryAfter`（等待的
+  唯一入口）与同包测试助手 `retryGate`：测试确定性地把 worker 停在
+  "重试休眠中"并显式放行。
+  - `TestSafeSend_ReportsDropOnFullBuffer`：2.18s → 0.08s，且去掉了
+    "固定 sleep(100ms) 后硬断言"的时序依赖。
+  - `TestCloseTwiceWaitsForDrain`：1.23s → 0.18s，并**真正验证了它
+    声称的行为**——原注释自承"第二个 Close 必须阻塞 400ms 依赖 fill
+    阶段不上线的时序"，所谓"排空"从未被观察到，断言只覆盖了"两次
+    Close 都返回 nil"。现在断言放行前第二个 Close 不返回。
+- **mbta 离线夹具**：只测纯记账逻辑（`handleResult`、`trackBatchSize`）
+  的用例此前走完整的 QUIC 握手。新增 `newOfflineHandler`（不拨号），
+  `TestHandleResult_ReleasedAfterAcceptedCounts` 的测试体从 ~2s 降到
+  ~0.1ms。mbta 包整体 5.86s → 1.70s（带 race 约 19s → 3s）；剩余的
+  约 1s 是测试二进制的固定启动成本，记在首个测试上，与用例无关。
+- **拨号失败不再降级**：mbta 3 处 `t.Skipf("in-process server setup
+  failed")` 改为失败即失败。
+- **syslog 回归间歇性从未运行**（本轮新发现）：两处 `t.Skipf("NewHandler
+  failed during initial dial")`，外加一处更隐蔽的 `t.Logf` + `return`
+  ——不带 Skip 的静默提前返回，测试显示 PASS 但什么都没验证。根因是
+  夹具自身的竞态：服务端故意"接受即 RST"，而 `close(ready)` 只保证
+  goroutine 已启动、挡不住 RST 在初始拨号期间到达。受影响的包括
+  `TestSafeSend_ErrorHandlerReentrantClose`（重入 Close 死锁回归）。
+  修复：服务端循环接受直到 listener 关闭 + `dialOrFail`（带重试的
+  构造，只重试连接类错误，耗尽即失败）。实测 syslog + mbta 各 40 轮：
+  0 Skip、0 FAIL。
+- 修正上一轮报告：当时称"默认构建 0 个 Skip"是取样不足的结论——跳过
+  是间歇性的，十次里只出现一次。
+
 ## [0.1.0-41] - 2026-11-29
 
 ### Fixed — 回归检查与未覆盖面补查

@@ -3,6 +3,7 @@ package syslog
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -672,45 +673,36 @@ func TestHandler_SetErrorHandler(t *testing.T) {
 	listener, err := listenTCP()
 	require.NoError(t, err, "listen")
 
-	// ready 确保 Accept goroutine 先阻塞在 Accept() 上，
-	// NewHandler 再尝试连接——消除 RST 在初始拨号期间到达的竞争，
-	// 否则测试会变成 NewHandler 报错而非写错误路径。
-	ready := make(chan struct{})
+	// 服务端循环"接受即 RST"直到 listener 关闭（0.1.0-42）。此前只接受
+	// 一次，且靠 close(ready) "消除竞争"——但 close(ready) 只保证
+	// goroutine 已启动，不保证它已阻塞在 Accept，更挡不住 RST 在初始
+	// 拨号期间到达：初始拨号会间歇性失败。循环接受让 dialOrFail 的
+	// 每次重试都有连接可撞。
 	go func() {
-		close(ready)
-		conn, err := listener.Accept()
-		if err != nil {
-			return
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			if tc, ok := conn.(*net.TCPConn); ok {
+				_ = tc.SetLinger(0)
+			}
+			_ = conn.Close()
 		}
-		if tc, ok := conn.(*net.TCPConn); ok {
-			_ = tc.SetLinger(0)
-		}
-		_ = conn.Close()
 	}()
-	<-ready
 
 	var mu sync.Mutex
 	var gotErr string
 
-	h, err := NewHandler(Config{
+	// 0.1.0-42：此前初始拨号失败时 t.Logf + return——测试显示 PASS
+	// 但什么都没验证。改为 dialOrFail（带重试，耗尽即失败）；服务端
+	// 在构造阶段循环接受并 RST，重试拨号才有连接可撞。
+	h := dialOrFail(t, Config{
 		Network:    "tcp",
 		Address:    listener.Addr().String(),
 		Tag:        "test",
 		RetryDelay: 50 * time.Millisecond,
 	})
-	if err != nil {
-		// 某些环境（尤其是 CI runner）中，被接受后立即关闭连接产生的
-		// RST 会在 NewHandler 内的初始拨号期间到达客户端，导致
-		// NewHandler 本身失败。测试意图是验证错误到达自定义
-		// handler——NewHandler 使用默认 handler（stderr），
-		// 因此我们在下方经默认 handler 断言捕获该路径。
-		_ = listener.Close()
-		// NewHandler 在返回前就失败了，没有可设置自定义错误
-		// 处理器的 handler。错误已经默认 handler 路径上报——
-		// 这是可接受的行为。
-		t.Logf("NewHandler failed during initial dial (expected on some CI): %v", err)
-		return
-	}
 	defer func() { _ = h.Close() }()
 
 	h.SetErrorHandler(func(he *mebsuta.HandlerError) {
@@ -753,34 +745,30 @@ func TestSafeSend_ErrorHandlerReentrantClose(t *testing.T) {
 
 	// 接受一个连接后用 RST（SetLinger(0)）杀掉它：写立即失败且
 	// Reconnect=false 下 0.1.0-24 起按丢弃处理（不再空转重试）。
-	ready := make(chan struct{})
+	// 循环"接受即 RST"直到 listener 关闭（0.1.0-42）。此前的
+	// close(ready) 同步声称能"消除 RST 在初始拨号期间到达的竞争"，
+	// 但它只保证 goroutine 已启动——初始拨号会间歇性失败，而失败
+	// 即 t.Skipf，让本死锁回归在 CI 上间歇性地从未运行。
 	go func() {
-		close(ready)
-		conn, err := listener.Accept()
-		if err != nil {
-			return
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			if tc, ok := conn.(*net.TCPConn); ok {
+				_ = tc.SetLinger(0)
+			}
+			_ = conn.Close()
 		}
-		if tc, ok := conn.(*net.TCPConn); ok {
-			_ = tc.SetLinger(0)
-		}
-		_ = conn.Close()
 	}()
-	<-ready
 
-	h, err := NewHandler(Config{
+	h := dialOrFail(t, Config{
 		Network:    "tcp",
 		Address:    listener.Addr().String(),
 		Tag:        "test",
 		BufferSize: 1,
 		Reconnect:  boolPtr(false),
 	})
-	// 某些 CI runner 会在初始拨号期间送达 RST；死锁
-	// 回归需要存活的 handler，因此直接跳过而非失败。
-	if err != nil {
-		_ = listener.Close()
-		t.Skipf("NewHandler failed during initial dial: %v", err)
-	}
-
 	var ehCalls atomic.Int32
 	h.SetErrorHandler(func(*mebsuta.HandlerError) {
 		ehCalls.Add(1)
@@ -839,6 +827,37 @@ func TestFormatStructuredMessage_LogValuerResolved(t *testing.T) {
 }
 
 func boolPtr(b bool) *bool { return &b }
+
+// dialOrFail 以 NewHandler 构造 handler，对初始拨号的瞬时失败重试，
+// 重试耗尽则让测试失败（0.1.0-42）。
+//
+// 取代此前的 t.Skipf("NewHandler failed during initial dial")：部分夹具
+// 的服务端故意接受连接后立刻 RST，RST 早于拨号完成时初始拨号就会失败
+// ——是夹具自身的竞态，不是环境问题。跳过等于这些回归（重入 Close
+// 死锁、有界排空）在 CI 上间歇性地从未运行。
+//
+// 只重试连接类错误：配置错误立即失败，不掩盖真正的缺陷。
+func dialOrFail(t *testing.T, cfg Config) *Handler {
+	t.Helper()
+	const attempts = 5
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		h, err := NewHandler(cfg)
+		if err == nil {
+			return h
+		}
+		lastErr = err
+		var ce *mebsuta.ConfigError
+		if errors.As(err, &ce) {
+			require.FailNow(t, "NewHandler rejected the config", "%v", err)
+		}
+		if i < attempts-1 {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	require.FailNow(t, "NewHandler failed after retries", "last error: %v", lastErr)
+	return nil
+}
 
 type redactValuer struct{}
 
@@ -925,30 +944,28 @@ func TestHandler_ConcurrentClose_WaitsForDrain(t *testing.T) {
 	require.NoError(t, err, "listen")
 	defer func() { _ = listener.Close() }()
 
-	ready := make(chan struct{})
+	// 循环"接受即 RST"直到 listener 关闭（0.1.0-42）：只接受一次时，
+	// 初始拨号若撞上 RST 就失败，此前的 t.Skipf 让本回归间歇性地
+	// 从未运行。
 	go func() {
-		close(ready)
-		conn, err := listener.Accept()
-		if err != nil {
-			return
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			if tc, ok := conn.(*net.TCPConn); ok {
+				_ = tc.SetLinger(0)
+			}
+			_ = conn.Close()
 		}
-		if tc, ok := conn.(*net.TCPConn); ok {
-			_ = tc.SetLinger(0)
-		}
-		_ = conn.Close()
 	}()
-	<-ready
 
-	h, err := NewHandler(Config{
+	h := dialOrFail(t, Config{
 		Network:    "tcp",
 		Address:    listener.Addr().String(),
 		Tag:        "test",
 		RetryDelay: 200 * time.Millisecond,
 	})
-	if err != nil {
-		_ = listener.Close()
-		t.Skipf("NewHandler failed during initial dial: %v", err)
-	}
 	_ = listener.Close()
 
 	// 一条在途消息让 processQueue 在 Close 的 close(buffer) 之后
