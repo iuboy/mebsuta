@@ -475,9 +475,10 @@ func TestContractJSONHandler_TruncationMarkerOnDepth(t *testing.T) {
 
 // TestContractJSONHandler_NestedUnserializableFallback is the regression test
 // for the silent record loss: a NaN (or chan/func) nested inside a map attr
-// used to fail json.Marshal, and Handle returned the error — which
-// slog.Logger discards — so the record vanished with no trace. Now a
-// fallback ERROR record must be written.
+// fails json.Marshal, and Handle must not return the error (slog discards
+// it — the record would vanish). 0.1.0-40 起第一级降级保留 envelope：
+// attributes 整体替换为截断标记并携带编码失败原因，消息与级别原样；
+// 最小回退记录仅在该形态也不可编码时使用。
 func TestContractJSONHandler_NestedUnserializableFallback(t *testing.T) {
 	h, buf := newJSONHandler(t)
 
@@ -486,15 +487,13 @@ func TestContractJSONHandler_NestedUnserializableFallback(t *testing.T) {
 	require.NoError(t, h.Handle(context.Background(), r), "Handle returned error instead of degrading")
 
 	out := buf.String()
-	require.Contains(t, out, "marshal failed", "expected fallback record")
 	var parsed map[string]any
-	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(out)), &parsed), "fallback output is not valid JSON: %s", out)
-	// B6:回退记录保留原级别(INFO 不再伪装 ERROR;AUDIT 同理保持
-	// AUDIT 并携带已提升的审计字段——见 AuditFallback 测试)。
-	require.Equal(t, "INFO", parsed["level"], "fallback keeps original level")
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(out)), &parsed), "degraded output is not valid JSON: %s", out)
+	require.Equal(t, "INFO", parsed["level"], "degraded record keeps original level")
+	require.Equal(t, "IMPORTANT audit message", parsed["message"], "degraded record keeps the original message")
 	attrs := parsed["attributes"].(map[string]any)
-	require.Contains(t, attrs["original_message"].(string), "IMPORTANT audit message", "fallback lost original message")
-	require.NotNil(t, attrs["marshal_error"], "fallback missing marshal_error attribute")
+	require.Equal(t, true, attrs["_truncated"], "attributes replaced by the truncation marker")
+	require.Contains(t, attrs["_marshal_error"], "NaN", "marshal cause recorded in attributes")
 }
 
 // TestContractJSONHandler_AuditFallbackKeepsAuditFields:序列化失败的
@@ -520,7 +519,7 @@ func TestContractJSONHandler_AuditFallbackKeepsAuditFields(t *testing.T) {
 	require.Equal(t, "user:42", parsed["actor"], "promoted actor survives the fallback")
 	require.Equal(t, true, parsed["success"], "promoted success survives the fallback")
 	attrs := parsed["attributes"].(map[string]any)
-	require.Contains(t, attrs["marshal_error"], "NaN", "marshal cause recorded")
+	require.Contains(t, attrs["_marshal_error"], "NaN", "marshal cause recorded")
 }
 
 // =============================================================================
@@ -531,7 +530,7 @@ func TestContractJSONHandler_AuditFallbackKeepsAuditFields(t *testing.T) {
 // 值被值级预裁剪,其余属性保留,_truncated 标记置位,整行仍在预算内。
 func TestJSONHandler_BudgetTrimsOversizedString(t *testing.T) {
 	var buf bytes.Buffer
-	h := newContractJSONHandlerBudget(&buf, nil, 512).(*contractJSONHandler)
+	h := newContractJSONHandlerBudget(&buf, nil, 512, false).(*contractJSONHandler)
 
 	r := slog.NewRecord(time.Now(), slog.LevelInfo, "trim me", 0)
 	r.AddAttrs(
@@ -563,7 +562,7 @@ func TestJSONHandler_BudgetFallsBackToMarker(t *testing.T) {
 
 	t.Run("marker alone fits, message intact", func(t *testing.T) {
 		var buf bytes.Buffer
-		h := newContractJSONHandlerBudget(&buf, nil, 256).(*contractJSONHandler)
+		h := newContractJSONHandlerBudget(&buf, nil, 256, false).(*contractJSONHandler)
 		require.NoError(t, h.Handle(context.Background(), record()))
 
 		line := buf.Bytes()
@@ -576,7 +575,7 @@ func TestJSONHandler_BudgetFallsBackToMarker(t *testing.T) {
 
 	t.Run("tight budget truncates the message", func(t *testing.T) {
 		var buf bytes.Buffer
-		h := newContractJSONHandlerBudget(&buf, nil, 128).(*contractJSONHandler)
+		h := newContractJSONHandlerBudget(&buf, nil, 128, false).(*contractJSONHandler)
 		require.NoError(t, h.Handle(context.Background(), record()))
 
 		line := buf.Bytes()

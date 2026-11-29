@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/iuboy/mebsuta"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,9 +39,11 @@ func TestConfig_RetryDelayDefaultAndCap(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 500*time.Millisecond, cfg.RetryDelay, "unset RetryDelay should default to 500ms")
 
-	cfg, err = cfgWith(func(c *Config) { c.RetryDelay = 10 * time.Minute }).Validate()
-	require.NoError(t, err)
-	require.Equal(t, MaxRetryDelay, cfg.RetryDelay, "oversized RetryDelay should be clamped to MaxRetryDelay")
+	// 0.1.0-40：超上限从钳制改为拒绝（fail-fast，SPEC 契约第 6 条）。
+	_, err = cfgWith(func(c *Config) { c.RetryDelay = 10 * time.Minute }).Validate()
+	require.Error(t, err, "oversized RetryDelay must be rejected")
+	var cfgErr *mebsuta.ConfigError
+	require.ErrorAs(t, err, &cfgErr)
 	require.Equal(t, 30*time.Second, MaxRetryDelay, "MaxRetryDelay must stay aligned with the syslog handler's cap")
 
 	cfg, err = cfgWith(func(c *Config) { c.RetryDelay = 2 * time.Second }).Validate()
@@ -55,13 +59,11 @@ func TestConfig_MaxRecordBytes(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, DefaultMaxRecordBytes, cfg.MaxRecordBytes, "unset MaxRecordBytes should default to DefaultMaxRecordBytes")
 
-	cfg, err = cfgWith(func(c *Config) { c.MaxRecordBytes = -1 }).Validate()
-	require.NoError(t, err)
-	require.Equal(t, DefaultMaxRecordBytes, cfg.MaxRecordBytes, "negative MaxRecordBytes should default")
-
-	cfg, err = cfgWith(func(c *Config) { c.MaxRecordBytes = 64 * 1024 * 1024 }).Validate()
-	require.NoError(t, err)
-	require.Equal(t, MaxRecordBytesCap, cfg.MaxRecordBytes, "oversized MaxRecordBytes should be clamped to MaxRecordBytesCap")
+	// 0.1.0-40：负值从"静默取默认"、超上限从钳制，统一改为拒绝。
+	_, err = cfgWith(func(c *Config) { c.MaxRecordBytes = -1 }).Validate()
+	require.Error(t, err, "negative MaxRecordBytes must be rejected")
+	_, err = cfgWith(func(c *Config) { c.MaxRecordBytes = 64 * 1024 * 1024 }).Validate()
+	require.Error(t, err, "oversized MaxRecordBytes must be rejected")
 
 	cfg, err = cfgWith(func(c *Config) { c.MaxRecordBytes = 4096 }).Validate()
 	require.NoError(t, err)

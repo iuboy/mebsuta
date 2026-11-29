@@ -7,6 +7,7 @@ package handlerkit
 
 import (
 	"fmt"
+	"os"
 	"sync/atomic"
 	"time"
 )
@@ -34,13 +35,26 @@ func (e *HandlerError) Error() string {
 type ErrorHandler func(*HandlerError)
 
 // ReportError 在 ErrorHandler 非 nil 时调用它。
+//
+// panic 遏制（SPEC Handler 通用契约第 3 条）：用户回调的 panic 不越出库
+// 边界。safeMulti/MetricsHandler/ContextExtractor 只保护同步 Handle 路径，
+// 而本函数是全部内部错误上报的唯一入口——syslog/mbta/database 的后台
+// worker、queue.NoteDrop 的异步投递都在没有恢复的 goroutine 里经它调用
+// 用户回调，回调 panic 曾直接击杀进程。panic 转为尽力 stderr 写：上报
+// 失败不静默，但也不带倒宿主进程。
 func ReportError(eh ErrorHandler, he *HandlerError) {
-	if eh != nil {
-		if he.Time.IsZero() {
-			he.Time = time.Now()
-		}
-		eh(he)
+	if eh == nil {
+		return
 	}
+	if he.Time.IsZero() {
+		he.Time = time.Now()
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			fmt.Fprintf(os.Stderr, "mebsuta: error handler panic recovered: %v (original error: %v)\n", p, he)
+		}
+	}()
+	eh(he)
 }
 
 // ErrorSlot 是跨 WithAttrs/WithGroup 克隆共享的 ErrorHandler 原子槽位:

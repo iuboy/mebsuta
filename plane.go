@@ -44,6 +44,13 @@ type planeRouter struct {
 }
 
 func (h *planeRouter) Enabled(ctx context.Context, level slog.Level) bool {
+	// Enabled 按 Handle 的实际目的地判定（0.1.0-40）：审计波段的记录
+	// 在配置了审计面时路由到审计链，此前 Enabled 只咨询默认链——默认
+	// 链级别高于 LevelAudit 时，审计面明明会接收的记录在 Enabled 处
+	// 被判丢弃，slog 根本不会调用 Handle（实验复现：审计记录丢失）。
+	if ph, ok := h.planes[PlaneAudit]; ok && level >= LevelAudit {
+		return ph.Enabled(ctx, level)
+	}
 	return h.def.Enabled(ctx, level)
 }
 
@@ -59,12 +66,13 @@ func (h *planeRouter) Handle(ctx context.Context, r slog.Record) error {
 // 审计链——两条链都可能服务该视图的记录。
 func (h *planeRouter) WithAttrs(attrs []slog.Attr) slog.Handler {
 	if name := planeNameOf(attrs); name != "" {
-		return &boundPlane{router: h, chain: applyView(h.planeOf(name), attrs, nil)}
+		return &boundPlane{router: h, chain: applyView(h.planeOf(name), attrs, nil), preset: cloneAttrs(attrs)}
 	}
 	return &boundPlane{
 		router: h,
 		chain:  applyView(h.def, attrs, nil),
 		audit:  applyView(h.planes[PlaneAudit], attrs, nil),
+		preset: cloneAttrs(attrs),
 	}
 }
 
@@ -79,7 +87,16 @@ func (h *planeRouter) WithGroup(name string) slog.Handler {
 		router: h,
 		chain:  h.def.WithGroup(name),
 		audit:  applyView(h.planes[PlaneAudit], nil, &name),
+		group:  name,
 	}
+}
+
+// cloneAttrs 复制一份属性切片，视图持有自己的存储（slog With* 的
+// 不可变契约——调用方可能复用入参切片）。
+func cloneAttrs(attrs []slog.Attr) []slog.Attr {
+	out := make([]slog.Attr, len(attrs))
+	copy(out, attrs)
+	return out
 }
 
 func (h *planeRouter) unwrapHandler() slog.Handler { return h.fanout }
@@ -94,11 +111,15 @@ func (h *planeRouter) planeOf(name string) slog.Handler {
 
 // boundPlane 是路由器的 With/WithGroup 派生视图。chain 为本视图的主链;
 // audit 非 nil 时(未显式标记平面)LevelAudit 记录路由到同样带本视图
-// 预设的审计链视图。
+// 预设的审计链视图。preset/group 记住本视图累积的预设属性与 group：
+// 后到的平面标记重绑定时把它们一并迁移——此前重绑定只应用新属性，
+// 已有的预设（如 request_id）曾无声消失（0.1.0-40，实验复现）。
 type boundPlane struct {
 	router *planeRouter
 	chain  slog.Handler
 	audit  slog.Handler // nil = 固定平面绑定或未配置审计面
+	preset []slog.Attr  // 本视图累积的预设属性（重绑定时随迁）
+	group  string       // 本视图累积的 group 路径（重绑定时随迁）
 }
 
 func (b *boundPlane) Enabled(ctx context.Context, level slog.Level) bool {
@@ -117,28 +138,48 @@ func (b *boundPlane) serve(level slog.Level) slog.Handler {
 }
 
 func (b *boundPlane) WithAttrs(attrs []slog.Attr) slog.Handler {
-	// 后到的平面标记:重新绑定到对应平面链。已应用到本视图 chain 的
-	// 预设不随迁——平面绑定应是 logger 的第一个 With(Plane() 正是
-	// 如此);此路径仅为防御非常规使用顺序。
+	// 后到的平面标记:重新绑定到对应平面链,并把本视图已累积的预设
+	// 属性与 group 一并迁移——平面绑定通常应是 logger 的第一个 With
+	//（Plane() 正是如此）,但 logger.With("k",v).With(Plane(...)) 的
+	// 使用顺序合法且此前会丢失 k（0.1.0-40 修复）。
 	if name := planeNameOf(attrs); name != "" {
-		return &boundPlane{router: b.router, chain: applyView(b.router.planeOf(name), attrs, nil)}
+		merged := make([]slog.Attr, 0, len(b.preset)+len(attrs))
+		merged = append(merged, b.preset...)
+		merged = append(merged, attrs...)
+		return &boundPlane{
+			router: b.router,
+			chain:  applyView(b.router.planeOf(name), merged, &b.group),
+			preset: merged,
+			group:  b.group,
+		}
 	}
+	next := make([]slog.Attr, 0, len(b.preset)+len(attrs))
+	next = append(next, b.preset...)
+	next = append(next, attrs...)
 	return &boundPlane{
 		router: b.router,
 		chain:  b.chain.WithAttrs(attrs),
 		audit:  withView(b.audit, attrs, nil),
+		preset: next,
+		group:  b.group,
 	}
 }
 
 func (b *boundPlane) WithGroup(name string) slog.Handler {
-	// slog:WithGroup("") 是 no-op。
+	// slog：WithGroup("") 是 no-op。
 	if name == "" {
 		return b
+	}
+	group := name
+	if b.group != "" {
+		group = b.group + "." + name
 	}
 	return &boundPlane{
 		router: b.router,
 		chain:  b.chain.WithGroup(name),
 		audit:  withView(b.audit, nil, &name),
+		preset: b.preset,
+		group:  group,
 	}
 }
 

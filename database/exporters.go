@@ -17,6 +17,7 @@ import (
 
 	"github.com/iuboy/mebsuta"
 	"github.com/iuboy/mebsuta/internal/handlerkit"
+	"github.com/iuboy/mebsuta/internal/textutil"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdkmetricdata "go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -163,15 +164,17 @@ func spanToRow(sp sdktrace.ReadOnlySpan) SpanRow {
 		TraceID:      sc.TraceID().String(),
 		SpanID:       sc.SpanID().String(),
 		ParentSpanID: parent.SpanID().String(),
-		Name:         sp.Name(),
-		Kind:         sp.SpanKind().String(),
-		StartTime:    sp.StartTime(),
-		EndTime:      sp.EndTime(),
-		DurationMS:   float64(sp.EndTime().Sub(sp.StartTime())) / float64(time.Millisecond),
-		StatusCode:   sp.Status().Code.String(),
-		StatusMsg:    sp.Status().Description,
-		Attributes:   attrsJSON(sp.Attributes()),
-		ServiceName:  resourceServiceName(sp.Resource()),
+		// 0.1.0-40：TEXT 列拒绝 NUL——span 名与状态消息与日志消息同规则
+		// 清洗，一条脏 span 不再拖垮整个导出批次。
+		Name:        textutil.SanitizeText(sp.Name()),
+		Kind:        sp.SpanKind().String(),
+		StartTime:   sp.StartTime(),
+		EndTime:     sp.EndTime(),
+		DurationMS:  float64(sp.EndTime().Sub(sp.StartTime())) / float64(time.Millisecond),
+		StatusCode:  sp.Status().Code.String(),
+		StatusMsg:   textutil.SanitizeText(sp.Status().Description),
+		Attributes:  attrsJSON(sp.Attributes()),
+		ServiceName: resourceServiceName(sp.Resource()),
 	}
 	if events := sp.Events(); len(events) > 0 {
 		type flatEvent struct {
@@ -320,13 +323,15 @@ func metricRows(m sdkmetricdata.Metrics, svc string) []MetricRow {
 		kvs := a.ToSlice()
 		return attrsJSON(kvs)
 	}
+	// 指标名进入 TEXT 列，与 span 名同规则清洗（0.1.0-40）。
+	name := textutil.SanitizeText(m.Name)
 	switch data := m.Data.(type) {
 	case sdkmetricdata.Sum[int64]:
 		rows := make([]MetricRow, 0, len(data.DataPoints))
 		for _, dp := range data.DataPoints {
 			v := float64(dp.Value)
 			rows = append(rows, MetricRow{
-				ID: newRecordID(), Name: m.Name, Kind: "sum", Monotonic: data.IsMonotonic,
+				ID: newRecordID(), Name: textutil.SanitizeText(m.Name), Kind: "sum", Monotonic: data.IsMonotonic,
 				Temporality: data.Temporality.String(), Value: &v,
 				Attributes: attrs(dp.Attributes), ServiceName: svc, StartTS: dp.StartTime, TS: dp.Time,
 			})
@@ -337,7 +342,7 @@ func metricRows(m sdkmetricdata.Metrics, svc string) []MetricRow {
 		for _, dp := range data.DataPoints {
 			v := dp.Value
 			rows = append(rows, MetricRow{
-				ID: newRecordID(), Name: m.Name, Kind: "sum", Monotonic: data.IsMonotonic,
+				ID: newRecordID(), Name: textutil.SanitizeText(m.Name), Kind: "sum", Monotonic: data.IsMonotonic,
 				Temporality: data.Temporality.String(), Value: &v,
 				Attributes: attrs(dp.Attributes), ServiceName: svc, StartTS: dp.StartTime, TS: dp.Time,
 			})
@@ -348,7 +353,7 @@ func metricRows(m sdkmetricdata.Metrics, svc string) []MetricRow {
 		for _, dp := range data.DataPoints {
 			v := float64(dp.Value)
 			rows = append(rows, MetricRow{
-				ID: newRecordID(), Name: m.Name, Kind: "gauge",
+				ID: newRecordID(), Name: textutil.SanitizeText(m.Name), Kind: "gauge",
 				Value: &v, Attributes: attrs(dp.Attributes), ServiceName: svc, TS: dp.Time,
 			})
 		}
@@ -358,15 +363,15 @@ func metricRows(m sdkmetricdata.Metrics, svc string) []MetricRow {
 		for _, dp := range data.DataPoints {
 			v := dp.Value
 			rows = append(rows, MetricRow{
-				ID: newRecordID(), Name: m.Name, Kind: "gauge",
+				ID: newRecordID(), Name: textutil.SanitizeText(m.Name), Kind: "gauge",
 				Value: &v, Attributes: attrs(dp.Attributes), ServiceName: svc, TS: dp.Time,
 			})
 		}
 		return rows
 	case sdkmetricdata.Histogram[int64]:
-		return histogramRows(m.Name, intHistogramToFloat(data), svc)
+		return histogramRows(name, intHistogramToFloat(data), svc)
 	case sdkmetricdata.Histogram[float64]:
-		return histogramRows(m.Name, data, svc)
+		return histogramRows(name, data, svc)
 	default:
 		// 指数直方图与异构聚合不会被 database
 		// 后端持久化；请为它们使用 OTLP 路径。
@@ -404,7 +409,7 @@ func histogramRows(name string, h sdkmetricdata.Histogram[float64], svc string) 
 		}
 		sum := dp.Sum
 		rows = append(rows, MetricRow{
-			ID: newRecordID(), Name: name, Kind: "histogram",
+			ID: newRecordID(), Name: textutil.SanitizeText(name), Kind: "histogram",
 			Temporality: h.Temporality.String(), Sum: &sum, Count: &count,
 			Attributes: attrSetJSON(dp.Attributes), ServiceName: svc, StartTS: dp.StartTime, TS: dp.Time,
 		})
@@ -426,7 +431,9 @@ func attrsJSON(kvs []attribute.KeyValue) json.RawMessage {
 	if err != nil {
 		return nil
 	}
-	return data
+	// 0.1.0-40：与日志 fields 同一道兜底——属性值里的 NUL 经编码成为
+	// \u0000 转义，jsonb 列在服务端拒收，曾拖垮整个导出批次。
+	return textutil.SanitizeJSONBytes(data)
 }
 
 // exportAttrValue 把 otel 属性值转换为 jsonb 可直接存储的原生 JSON

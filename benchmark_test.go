@@ -62,7 +62,10 @@ func BenchmarkSamplingHandler_Pass(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	h := WithSampling(inner, SamplingConfig{Enabled: true, Initial: b.N + 100, Thereafter: 1, Window: 10 * time.Second})
+	h, err := NewSamplingHandler(inner, SamplingConfig{Enabled: true, Initial: b.N + 100, Thereafter: 1, Window: 10 * time.Second})
+	if err != nil {
+		b.Fatal(err)
+	}
 	logger := slog.New(h)
 
 	b.ResetTimer()
@@ -78,7 +81,10 @@ func BenchmarkSamplingHandler_Drop(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	h := WithSampling(inner, SamplingConfig{Enabled: true, Initial: 1, Thereafter: 1000000, Window: 10 * time.Second})
+	h, err := NewSamplingHandler(inner, SamplingConfig{Enabled: true, Initial: 1, Thereafter: 1000000, Window: 10 * time.Second})
+	if err != nil {
+		b.Fatal(err)
+	}
 	logger := slog.New(h)
 
 	b.ResetTimer()
@@ -94,7 +100,10 @@ func BenchmarkAsyncHandler(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	h := WithAsync(inner, AsyncConfig{BufferSize: 1024})
+	h, err := NewAsyncHandler(inner, AsyncConfig{BufferSize: 1024})
+	if err != nil {
+		b.Fatal(err)
+	}
 	logger := slog.New(h)
 
 	b.ResetTimer()
@@ -115,7 +124,10 @@ func BenchmarkMetricsHandler(b *testing.B) {
 		b.Fatal(err)
 	}
 	m := &nopMetrics{}
-	h := WithMetrics(inner, m, "stdout")
+	h, err := NewMetricsHandler(inner, m, "stdout")
+	if err != nil {
+		b.Fatal(err)
+	}
 	logger := slog.New(h)
 
 	b.ResetTimer()
@@ -131,9 +143,12 @@ func BenchmarkContextExtractor(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	h := WithContextExtractor(inner, func(ctx context.Context) []slog.Attr {
+	h, err := NewContextExtractorHandler(inner, func(ctx context.Context) []slog.Attr {
 		return []slog.Attr{slog.String("trace_id", "abc-123")}
 	})
+	if err != nil {
+		b.Fatal(err)
+	}
 	logger := slog.New(h)
 
 	ctx := context.Background()
@@ -244,8 +259,14 @@ func BenchmarkHandlerChain_SamplingAsyncStdout(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	async := WithAsync(stdout, AsyncConfig{BufferSize: 4096})
-	sampled := WithSampling(async, SamplingConfig{Enabled: true, Initial: b.N + 100, Thereafter: 1, Window: 10 * time.Second})
+	async, err := NewAsyncHandler(stdout, AsyncConfig{BufferSize: 4096})
+	if err != nil {
+		b.Fatal(err)
+	}
+	sampled, err := NewSamplingHandler(async, SamplingConfig{Enabled: true, Initial: b.N + 100, Thereafter: 1, Window: 10 * time.Second})
+	if err != nil {
+		b.Fatal(err)
+	}
 	logger := slog.New(sampled)
 
 	b.ResetTimer()

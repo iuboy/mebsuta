@@ -54,23 +54,39 @@ func AuditEvent(eventType EventType, msg string, args ...any) {
 
 // AuditEventContext 记录一条显式指定事件类型与 context 的审计记录。
 //
-// event_type 会作为最后一个 key=value 对追加到日志属性中。
+// eventType 为空时回退 EventSystem：AUDIT 行必须携带 event_type
+// （SPEC JSON 契约），空字符串经 omitempty 编码后顶层键消失——空事件
+// 类型的审计行曾无 event_type 可查（0.1.0-40，实验复现）。
+//
+// 权威的 event_type 键值对前置到参数首位（0.1.0-40：原为追加在末尾
+// ——奇数个参数末尾的悬空键会把它挤错配对，authority 键整个消失）。
 // args 中任何 "event_type" 键都会被丢弃：last-wins 去重仅
 // 对基于 map 的（JSON）输出有效——Console/Text 格式会把两个
 // 键值对都输出，而采用 first-wins 的日志消费方会把审计事件归因于
 // 一个可能受攻击者影响的值。丢弃调用方传入的键，可让权威的
 // eventType 在每种输出格式中都保持唯一事实来源。
+// 奇数个参数末尾的悬空键原样透传（slog 渲染为 !BADKEY）——
+// 此前被静默丢弃，调用方的现场证据曾无声消失（0.1.0-40）。
+// 悬空键位于尾部，无法再影响前置的权威键的配对。
 func AuditEventContext(ctx context.Context, eventType EventType, msg string, args ...any) {
+	if eventType == "" {
+		eventType = EventSystem
+	}
 	// M7：将 args 拷贝到新切片，绝不改动调用方的底层数组——
 	// 变参 append 是个容易踩的坑，可能破坏调用方数据，
 	// 尤其是带冗余容量的切片被多个 goroutine 复用时。
 	allArgs := make([]any, 0, len(args)+2)
-	for i := 0; i+1 < len(args); i += 2 {
+	allArgs = append(allArgs, "event_type", string(eventType))
+	for i := 0; i < len(args); i += 2 {
+		if i+1 >= len(args) {
+			// 悬空键：透传而非静默丢弃（尾部位置，不影响权威键）。
+			allArgs = append(allArgs, args[i])
+			break
+		}
 		if k, ok := args[i].(string); ok && k == "event_type" {
 			continue
 		}
 		allArgs = append(allArgs, args[i], args[i+1])
 	}
-	allArgs = append(allArgs, "event_type", string(eventType))
 	slog.Log(ctx, LevelAudit, msg, allArgs...)
 }

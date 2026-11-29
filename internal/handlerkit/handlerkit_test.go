@@ -227,3 +227,28 @@ func TestRateGate_ConcurrentSingleWinner(t *testing.T) {
 	wg.Wait()
 	require.Equal(t, int64(1), winners.Load(), "exactly one winner per interval under contention")
 }
+
+// TestReportError_ContainsCallbackPanic（P0-3 回归，0.1.0-40）：用户
+// ErrorHandler 的 panic 曾从后台 goroutine（syslog 重连、database
+// flush worker、queue.NoteDrop 的异步投递）直接击杀进程——实验复现，
+// 退出码 2。ReportError 是全部内部错误上报的唯一入口，必须遏制回调
+// panic 并降级为 stderr 写。
+func TestReportError_ContainsCallbackPanic(t *testing.T) {
+	require.NotPanics(t, func() {
+		ReportError(func(he *HandlerError) {
+			panic("user callback exploded")
+		}, &HandlerError{Component: "syslog", Operation: "reconnect", Err: errBoom})
+	}, "callback panic must not escape ReportError")
+}
+
+// TestErrorSlot_ContainsCallbackPanic:槽位路径与裸函数路径同一纪律。
+func TestErrorSlot_ContainsCallbackPanic(t *testing.T) {
+	slot := NewErrorSlot(func(he *HandlerError) {
+		panic("slot callback exploded: " + he.Err.Error())
+	})
+	require.NotPanics(t, func() {
+		slot.Report(&HandlerError{Component: "async", Operation: "process", Err: errBoom})
+	}, "callback panic must not escape ErrorSlot.Report")
+}
+
+var errBoom = errors.New("boom")

@@ -5,6 +5,7 @@ package database
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"testing"
@@ -222,7 +223,11 @@ func TestIntegration_Postgres_AuditLevel(t *testing.T) {
 	var entries []dbLogEntry
 	require.NoError(t, gdb.Table(h.table).Find(&entries).Error)
 	require.Len(t, entries, 1)
-	require.Equal(t, (slog.LevelError + 4).String(), entries[0].Level)
+	// B7 规范文本：AUDIT 行的 level 列为 "AUDIT"（0.1.0-39 声称已改，
+	// 本断言此前仍钉着 slog 的数值形式 "ERROR+4"——0.1.0-40 的波段化
+	// 使该声明真正兑现，此处对齐契约）。
+	require.Equal(t, "AUDIT", entries[0].Level)
+	require.Equal(t, 21, entries[0].SeverityNumber)
 
 	var fields map[string]any
 	require.NoError(t, json.Unmarshal(entries[0].Fields, &fields))
@@ -336,7 +341,11 @@ func TestIntegration_OpenGauss_AuditLevel(t *testing.T) {
 	var entries []dbLogEntry
 	require.NoError(t, gdb.Table(h.table).Find(&entries).Error)
 	require.Len(t, entries, 1)
-	require.Equal(t, (slog.LevelError + 4).String(), entries[0].Level)
+	// B7 规范文本：AUDIT 行的 level 列为 "AUDIT"（0.1.0-39 声称已改，
+	// 本断言此前仍钉着 slog 的数值形式 "ERROR+4"——0.1.0-40 的波段化
+	// 使该声明真正兑现，此处对齐契约）。
+	require.Equal(t, "AUDIT", entries[0].Level)
+	require.Equal(t, 21, entries[0].SeverityNumber)
 
 	var fields map[string]any
 	require.NoError(t, json.Unmarshal(entries[0].Fields, &fields))
@@ -369,4 +378,54 @@ func TestEnsureTables_Postgres(t *testing.T) {
 		require.NoError(t, db.Raw("SELECT count(*) FROM information_schema.tables WHERE table_name = ?", table).Scan(&n).Error)
 		require.Equal(t, int64(1), n, "table %s exists", table)
 	}
+}
+
+// TestIntegration_Postgres_PoisonIsolation（0.1.0-40 P0-2 端到端回归）：
+// 数据类毒丸（timestamptz 范围外的年份 → SQLSTATE 22008，22 类）曾拖垮
+// 整批且 3 次重试全部复现——同批 3 条中 1 条毒丸曾让全部丢失。隔离后
+// 好记录必须成批获救，毒丸单条定位丢弃。
+func TestIntegration_Postgres_PoisonIsolation(t *testing.T) {
+	h, gdb := newPostgresHandler(t)
+	h.SetErrorHandler(func(*mebsuta.HandlerError) {})
+
+	farFuture := time.Date(300000, 1, 1, 0, 0, 0, 0, time.UTC) // 超出 timestamptz 上限
+	entries := []dbLogEntry{
+		h.recordToDBEntry(context.Background(), slog.NewRecord(time.Now(), slog.LevelInfo, "good-1", 0)),
+		h.recordToDBEntry(context.Background(), slog.NewRecord(time.Now(), slog.LevelInfo, "good-2", 0)),
+		h.recordToDBEntry(context.Background(), slog.NewRecord(farFuture, slog.LevelWarn, "poison-out-of-range-time", 0)),
+		h.recordToDBEntry(context.Background(), slog.NewRecord(time.Now(), slog.LevelInfo, "good-3", 0)),
+	}
+
+	err := h.flush(entries, 20*time.Millisecond)
+	require.Error(t, err, "isolation reports the poison drop")
+	require.Contains(t, err.Error(), "poison", "the loss error must name the poison record")
+
+	var n int64
+	require.NoError(t, gdb.Raw(fmt.Sprintf(`SELECT count(*) FROM %s`, h.table)).Scan(&n).Error)
+	require.Equal(t, int64(3), n, "3 good records must be salvaged in real PostgreSQL")
+	require.Equal(t, int64(1), h.Dropped(), "exactly the poison record counts as dropped")
+}
+
+// TestIntegration_Postgres_NulAttributeDoesNotPoisonBatch（0.1.0-40
+// P0-2 端到端回归）：属性值含 NUL 曾让 jsonb 拒收整个批次
+// （SQLSTATE 22P05）。净化后同批记录必须全部落库。
+func TestIntegration_Postgres_NulAttributeDoesNotPoisonBatch(t *testing.T) {
+	h, gdb := newPostgresHandler(t)
+	h.SetErrorHandler(func(*mebsuta.HandlerError) {})
+
+	entries := []dbLogEntry{
+		h.recordToDBEntry(context.Background(), slog.NewRecord(time.Now(), slog.LevelInfo, "before-nul", 0)),
+		h.recordToDBEntry(context.Background(), func() slog.Record {
+			r := slog.NewRecord(time.Now(), slog.LevelWarn, "nul in the middle", 0)
+			r.AddAttrs(slog.String("padding", "fixed\x00width")) // C 风格定宽字段的现实形态
+			return r
+		}()),
+		h.recordToDBEntry(context.Background(), slog.NewRecord(time.Now(), slog.LevelInfo, "after-nul", 0)),
+	}
+
+	require.NoError(t, h.flush(entries, 20*time.Millisecond), "sanitised batch must insert cleanly")
+
+	var n int64
+	require.NoError(t, gdb.Raw(fmt.Sprintf(`SELECT count(*) FROM %s`, h.table)).Scan(&n).Error)
+	require.Equal(t, int64(3), n, "the NUL attribute must not poison the batch")
 }

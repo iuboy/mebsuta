@@ -33,7 +33,7 @@ func NewFileHandler(rotateCfg filerotate.Config, cfg FileConfig) (*FileHandler, 
 		return nil, fmt.Errorf("mebsuta: %w", err)
 	}
 
-	inner := newInnerHandler(w, EncodingType(cfg.Format), replaceAttr(cfg.Timezone), cfg.Timezone, cfg.MaxRecordBytes)
+	inner := newInnerHandler(w, EncodingType(cfg.Format), replaceAttr(cfg.Timezone), cfg.Timezone, cfg.MaxRecordBytes, cfg.AddSource)
 
 	h := &FileHandler{
 		handlerCore: newHandlerCore(),
@@ -79,15 +79,15 @@ func (h *FileHandler) WithGroup(name string) slog.Handler {
 	}
 }
 
-// Close 实现 io.Closer。在关闭底层 writer 之前，刷写内层 handler 中
-// 可能缓冲的数据。
-
 // SetLevel 运行时热调级别（0.1.0-14）。仅当构造期 Level 传入
 // *slog.LevelVar 时生效并返回 true；固定级别返回 false（进入
 // mebsuta.SetLevel 的 skipped 诚实面）。
 func (h *FileHandler) SetLevel(level slog.Level) bool {
 	return h.level.Set(level)
 }
+
+// Close 实现 io.Closer：关闭底层轮转 writer（排空在途压缩、执行
+// 最终备份清理）。JSON 编码直写 writer，无独立缓冲层。
 func (h *FileHandler) Close() error {
 	return h.writer.Close()
 }

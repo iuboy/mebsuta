@@ -15,7 +15,7 @@ func TestWithContextExtractor_WithGroup(t *testing.T) {
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelDebug})
 	require.NoError(t, err)
 
-	h := WithContextExtractor(inner, func(ctx context.Context) []slog.Attr {
+	h := mustExtractor(t, inner, func(ctx context.Context) []slog.Attr {
 		return []slog.Attr{slog.String("trace_id", "abc123")}
 	})
 	grouped := h.WithGroup("request")
@@ -34,7 +34,7 @@ func TestWithContextExtractor_NestedGroups(t *testing.T) {
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelDebug})
 	require.NoError(t, err)
 
-	h := WithContextExtractor(inner, func(ctx context.Context) []slog.Attr {
+	h := mustExtractor(t, inner, func(ctx context.Context) []slog.Attr {
 		return []slog.Attr{slog.String("trace_id", "xyz")}
 	})
 	nested := h.WithGroup("http").WithGroup("request")
@@ -52,7 +52,7 @@ func TestWithContextExtractor_WithGroupThenAttrs(t *testing.T) {
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelDebug})
 	require.NoError(t, err)
 
-	h := WithContextExtractor(inner, func(ctx context.Context) []slog.Attr {
+	h := mustExtractor(t, inner, func(ctx context.Context) []slog.Attr {
 		return []slog.Attr{slog.String("trace_id", "t1")}
 	})
 	child := h.WithGroup("req").WithAttrs([]slog.Attr{slog.String("method", "GET")})
@@ -71,7 +71,7 @@ func TestWithContextExtractor_EmptyGroupPassesThrough(t *testing.T) {
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelDebug})
 	require.NoError(t, err)
 
-	h := WithContextExtractor(inner, func(ctx context.Context) []slog.Attr {
+	h := mustExtractor(t, inner, func(ctx context.Context) []slog.Attr {
 		return []slog.Attr{slog.String("plain", "val")}
 	})
 
@@ -89,7 +89,7 @@ func TestWithContextExtractor_ContextPropagation(t *testing.T) {
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelDebug})
 	require.NoError(t, err)
 
-	h := WithContextExtractor(inner, func(ctx context.Context) []slog.Attr {
+	h := mustExtractor(t, inner, func(ctx context.Context) []slog.Attr {
 		if v, ok := ctx.Value(ctxKey("tenant")).(string); ok {
 			return []slog.Attr{slog.String("tenant", v)}
 		}
@@ -142,7 +142,7 @@ func TestUseContextExtractor_OptionWithGroup(t *testing.T) {
 func TestWithContextExtractor_UnwrapHandler(t *testing.T) {
 	inner, err := NewStdoutHandler(StdoutConfig{})
 	require.NoError(t, err)
-	h := WithContextExtractor(inner, func(ctx context.Context) []slog.Attr { return nil })
+	h := mustExtractor(t, inner, func(ctx context.Context) []slog.Attr { return nil })
 	uw, ok := h.(handlerUnwrapper)
 	require.True(t, ok, "should implement handlerUnwrapper")
 	require.Equal(t, inner, uw.unwrapHandler())
@@ -158,7 +158,7 @@ func TestWithContextExtractor_EmptyGroupNoMutation(t *testing.T) {
 		capturedAttrs = attrs
 	}}
 
-	h := WithContextExtractor(inner, func(ctx context.Context) []slog.Attr {
+	h := mustExtractor(t, inner, func(ctx context.Context) []slog.Attr {
 		return []slog.Attr{slog.String("ctx_key", "ctx_val")}
 	})
 
@@ -198,7 +198,7 @@ func (h *captureAttrsHandler) WithGroup(string) slog.Handler      { return h }
 func TestContextExtractor_PanicRecovered(t *testing.T) {
 	var buf mutexBuffer
 	inner := newContractJSONHandler(&buf, nil)
-	h := WithContextExtractor(inner, func(ctx context.Context) []slog.Attr {
+	h := mustExtractor(t, inner, func(ctx context.Context) []slog.Attr {
 		_ = ctx.Value(traceKey{}).(string) // panics when key absent
 		return nil
 	})
@@ -213,15 +213,16 @@ func TestContextExtractor_PanicRecovered(t *testing.T) {
 	require.NotZero(t, reported, "extractor panic was not reported to the error handler")
 }
 
-// TestContextExtractor_NilExtractorPassthrough: nil extractor must degrade to
-// a no-op pass-through, NOT replace the whole output chain with a discard
-// handler (which silently ate every log including audit records).
-func TestContextExtractor_NilExtractorPassthrough(t *testing.T) {
+// TestContextExtractor_NilExtractorRejected: nil extractor 以 *ConfigError
+// 拒绝（0.1.0-40）。此前的两级静默降级（discard handler 吞掉整条链、
+// 原样返回 inner）一并退役——nil 回调是配置错误，构造期就该报错。
+func TestContextExtractor_NilExtractorRejected(t *testing.T) {
 	var buf mutexBuffer
 	inner := newContractJSONHandler(&buf, nil)
-	h := WithContextExtractor(inner, nil)
-	_, same := h.(*contractJSONHandler)
-	require.True(t, same, "nil extractor should return inner unchanged, got %T", h)
-	slog.New(h).Info("still logged")
-	require.Contains(t, buf.String(), "still logged", "nil extractor discarded the output chain")
+	_, err := NewContextExtractorHandler(inner, nil)
+	require.Error(t, err)
+	var ce *ConfigError
+	require.ErrorAs(t, err, &ce)
+	_, err = NewContextExtractorHandler(nil, func(context.Context) []slog.Attr { return nil })
+	require.Error(t, err)
 }

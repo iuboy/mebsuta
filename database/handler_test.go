@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -682,12 +683,13 @@ func TestHandler_BatchInsertError(t *testing.T) {
 	_ = sqlDB.Close()
 }
 
-// TestConfig_BatchSizeCap 验证超大的 BatchSize 被钳制到
-// maxBatchSize，内部 channel/批次才不会无界增长。
+// TestConfig_BatchSizeCap 验证超大的 BatchSize 被拒绝（0.1.0-40 起钳制
+// 改为 fail-fast）——内部 channel/批次不得无界增长，误配在配置期暴露。
 func TestConfig_BatchSizeCap(t *testing.T) {
-	cfg, err := Config{Driver: "postgres", DSN: "postgres://u:p@127.0.0.1:5432/db", Table: "logs", BatchSize: 5_000_000}.Validate()
-	require.NoError(t, err)
-	require.Equal(t, maxBatchSize, cfg.BatchSize, "oversized BatchSize should be clamped to maxBatchSize")
+	_, err := Config{Driver: "postgres", DSN: "postgres://u:p@127.0.0.1:5432/db", Table: "logs", BatchSize: 5_000_000}.Validate()
+	require.Error(t, err, "oversized BatchSize must be rejected")
+	var cfgErr *mebsuta.ConfigError
+	require.ErrorAs(t, err, &cfgErr)
 }
 
 // TestConfig_BatchSizeDefault 验证 BatchSize <= 0 时的默认值。
@@ -796,7 +798,9 @@ func TestHandler_RecordLimitTruncatesOversizedRecord(t *testing.T) {
 
 	require.Equal(t, `{"mebsuta_truncated":true}`, string(entry.Fields), "oversized fields must be replaced by the marker")
 	require.LessOrEqual(t, len(entry.Message)+len(entry.Fields), 512, "truncated record must fit the limit")
-	require.Equal(t, int64(1), h.queue.Dropped(), "over-limit record must count as dropped")
+	// 0.1.0-40：截断是降级不是丢失——改记 Truncated()，不再混入 Dropped()。
+	require.Equal(t, int64(1), h.Truncated(), "over-limit record must count as truncated")
+	require.Equal(t, int64(0), h.Dropped(), "truncation must not count as dropped")
 }
 
 // TestHandler_RecordLimitKeepsSmallRecord 验证限内记录逐字节
@@ -865,7 +869,7 @@ func TestHandler_RecordLimitReportsRateLimited(t *testing.T) {
 
 	_ = h.recordToDBEntry(context.Background(), r)
 	require.Equal(t, int64(1), reported.Load(), "second report within the window must be rate-limited")
-	require.Equal(t, int64(2), h.queue.Dropped(), "every over-limit record must be counted")
+	require.Equal(t, int64(2), h.Truncated(), "every over-limit record must be counted as truncated")
 }
 
 // TestHandler_RecordLimitSignedAfterTruncation 验证大小上限与
@@ -1244,4 +1248,101 @@ func TestHandler_ZeroValueSafeSurface(t *testing.T) {
 	require.NoError(t, h.Close())
 	require.Error(t, h.Handle(context.Background(),
 		slog.NewRecord(time.Now(), slog.LevelInfo, "x", 0)))
+}
+
+// ---------------------------------------------------------------------------
+// 0.1.0-40 回归
+// ---------------------------------------------------------------------------
+
+// TestConfig_MarshalJSONMasksSigner（P1 回归）：IntegritySigner 是调用方
+// 注入的接口值,反射序列化会展开其导出字段——签名密钥曾以 base64 出现在
+// json.Marshal(Config) 的产物里(实验复现)。String/GoString 只打印算法名
+// 的纪律在 JSON 路径保持一致。
+func TestConfig_MarshalJSONMasksSigner(t *testing.T) {
+	cfg := cfgWith(func(c *Config) {
+		c.IntegritySigner = leakySigner{Key: []byte("SIGNING-KEY-DO-NOT-LOG")}
+	})
+	b, err := json.Marshal(cfg)
+	require.NoError(t, err)
+	require.NotContains(t, string(b), "SIGNING-KEY-DO-NOT-LOG", "signer internals must not leak via MarshalJSON")
+	require.NotContains(t, string(b), "bGVha3k", "no base64 leak of signer fields")
+	require.Contains(t, string(b), `"IntegritySigner":null`)
+}
+
+type leakySigner struct{ Key []byte }
+
+func (s leakySigner) Sign(data []byte) ([]byte, []byte, error) { return data[:16], data, nil }
+func (s leakySigner) Algorithm() string                        { return "LEAKY" }
+
+// TestRecordToDBEntry_FieldsFreeOfNulEscape（P0-2 回归）：属性值里的
+// NUL 经 encoding/json 编码为 \u0000,jsonb 列在服务端拒绝该转义——
+// 端到端复现过一条脏属性拖垮整批。叶子净化(attrutil)与 marshal 兜底
+// (SanitizeJSONBytes) 之后,产物不得含该转义。
+func TestRecordToDBEntry_FieldsFreeOfNulEscape(t *testing.T) {
+	h, _ := newSQLiteHandler(t)
+
+	r := slog.NewRecord(time.Now(), slog.LevelInfo, "nul", 0)
+	r.AddAttrs(
+		slog.String("padding", "fixed\x00width"),          // 字符串叶子:attrutil 净化
+		slog.Any("nested", map[string]any{"x": "a\x00b"}), // KindAny 载荷:marshal 兜底
+	)
+	entry := h.recordToDBEntry(context.Background(), r)
+
+	require.NotContains(t, string(entry.Fields), `\u0000`, "fields must not carry the \\u0000 escape")
+	// 字符串叶子经 attrutil 净化(NUL 剥除);KindAny 载荷经 marshal 兜底
+	// (转义文本改写为 \ufffd——jsonb 接受该转义,仅拒绝 \u0000)。
+	require.Contains(t, string(entry.Fields), "fixedwidth")
+	require.Contains(t, string(entry.Fields), `a\ufffdb`)
+}
+
+// TestIsDataException_ClassifiesSqlstate:数据类错误(SQLSTATE 22)不重试、
+// 走毒丸隔离;基础设施错误照旧重试。
+func TestIsDataException_ClassifiesSqlstate(t *testing.T) {
+	require.True(t, isDataException(errors.New(`ERROR: unsupported Unicode escape sequence (SQLSTATE 22P05)`)))
+	require.False(t, isDataException(errors.New(`ERROR: relation "logs" does not exist (SQLSTATE 42P01)`)))
+	require.False(t, isDataException(errors.New("sql: database is closed")))
+	require.False(t, isDataException(nil))
+}
+
+// TestFlush_PoisonIsolationSalvagesBatch（P0-2 回归）：一条毒丸曾拖垮
+// 整批且 3 次重试全部复现。数据类失败必须二分隔离——好记录成批获救,
+// 毒丸单条定位丢弃并计入 Dropped。
+func TestFlush_PoisonIsolationSalvagesBatch(t *testing.T) {
+	h, _ := newSQLiteHandler(t)
+	h.SetErrorHandler(func(*mebsuta.HandlerError) {})
+
+	good := func(i int) dbLogEntry {
+		e := h.recordToDBEntry(context.Background(), slog.NewRecord(time.Now(), slog.LevelInfo, fmt.Sprintf("good-%d", i), 0))
+		return e
+	}
+	batch := []dbLogEntry{good(1), good(2), good(3), good(4)}
+
+	// 注入故障:批次大小 >1 即以数据类错误失败(毒丸混在批中);
+	// 单条(隔离叶子)按内容判定——id 含 "-3" 的记录是毒丸。
+	prevInsert := insertBatchFn
+	insertBatchFn = func(ctx context.Context, hh *Handler, batch []dbLogEntry) error {
+		if len(batch) > 1 {
+			return fmt.Errorf("ERROR: invalid text representation (SQLSTATE 22P02)")
+		}
+		if strings.Contains(batch[0].Message, "poison") {
+			return fmt.Errorf("ERROR: invalid text representation (SQLSTATE 22P02)")
+		}
+		return prevInsert(ctx, hh, batch)
+	}
+	t.Cleanup(func() { insertBatchFn = prevInsert })
+
+	// 毒丸放进位置 3:二分 [1,2]|[3,4] → [3]|[4] → 单条定位。
+	poison := good(0)
+	poison.Message = "poison-record"
+	batch[2] = poison
+
+	err := h.flush(batch, time.Millisecond)
+	require.Error(t, err, "isolation reports the poison drop")
+
+	// 获救记录已落库。
+	var n int64
+	h.db.Table(h.table).Count(&n)
+	require.Equal(t, int64(3), n, "3 good records must be salvaged")
+	require.Equal(t, int64(1), h.Dropped(), "exactly the poison record is counted as dropped")
+	require.Equal(t, int64(0), h.Truncated())
 }

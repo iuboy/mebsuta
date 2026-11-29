@@ -8,13 +8,22 @@ async 行的 allocs 从 4 升到 8 是 `handlerkit.Queue` 的发送路径代价
 锁外上报纪律的结构性保证。基准经测试二进制直跑（`go test` 会把
 stderr 的丢弃报告中继进 stdout 扰动读数）。
 
+2026-11-29（0.1.0-40）：`AddSource` 默认关闭后 Stdout JSON 行的内存
+形态变化——source 曾无条件开启，每条记录付 `runtime.CallersFrames` +
+`Sprintf` 的代价。同机对照（写 /dev/null，三轮均值）：JSON 1673 →
+约 1570 ns/op、512B/13 → 264B/11 allocs（与 slog.JSONHandler 的差距
+从 ~64% 收窄到 ~54%，残余来自契约 map/池化与 NaNSafe 净化）；
+`AddSource: true` 时按 PC 缓存，每个调用点只解析一次。下表 Stdout
+各行为新默认（无 source）形态。
+
 ## Handler 开销
 
 | Handler | ns/op | B/op | allocs/op |
 |---------|-------|------|-----------|
-| StdoutHandler (JSON) | 1026 | 780 | 13 |
+| StdoutHandler (JSON, 无 source) | 1026 | ~260 | 11 |
+| StdoutHandler (JSON, AddSource) | 见上方对照说明 | — | — |
 | StdoutHandler (Console) | 450 | 183 | 1 |
-| StdoutHandler (WithAttrs) | 1051 | 911 | 16 |
+| StdoutHandler (WithAttrs) | 1051 | ~390 | 14 |
 | SamplingHandler (pass) | 783 | 812 | 9 |
 | SamplingHandler (drop) | 160 | 0 | 0 |
 | MetricsHandler | 982 | 957 | 13 |

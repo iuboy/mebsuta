@@ -197,3 +197,34 @@ func TestHandler_SetLevel(t *testing.T) {
 	require.Len(t, records, 1)
 	require.Equal(t, "kept", records[0].Body.GetStringValue())
 }
+
+// TestHandler_ResolvesLogValuer（P1 回归，0.1.0-40）：slog 契约要求
+// handler 在发射前解析 LogValuer——包装脱敏 LogValuer 的原始结构体曾
+// 原样进入 OTel 属性，把本应 REDACTED 的敏感值以 "%v" 泄漏给下游
+// （实验复现）。error 与 []byte 同测试覆盖转换改进。
+func TestHandler_ResolvesLogValuer(t *testing.T) {
+	h := NewHandler(nil, Config{MinLevel: slog.LevelDebug}) // nil provider:仅测 convert
+
+	r := slog.NewRecord(time.Now(), slog.LevelInfo, "login", 0)
+	r.AddAttrs(
+		slog.Any("tok", redactValuer{Secret: "s3cr3t"}),
+		slog.Any("err", errBoom{}),
+		slog.Any("raw", []byte("hello")),
+	)
+	attrs := h.convert(r)
+	got := map[string]string{}
+	for _, kv := range attrs {
+		got[string(kv.Key)] = kv.Value.String()
+	}
+	require.Equal(t, "REDACTED", got["tok"], "LogValuer must be resolved before emit")
+	require.Equal(t, "boom", got["err"], "error values must render their message")
+	require.Equal(t, "hello", got["raw"], "[]byte must render as string")
+}
+
+type redactValuer struct{ Secret string }
+
+func (v redactValuer) LogValue() slog.Value { return slog.StringValue("REDACTED") }
+
+type errBoom struct{}
+
+func (errBoom) Error() string { return "boom" }

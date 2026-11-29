@@ -182,7 +182,7 @@ func TestCloseAll_MultiHandler(t *testing.T) {
 func TestCloseAll_DecoratorChain(t *testing.T) {
 	inner, err := NewStdoutHandler(StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
-	sampling := WithSampling(inner, SamplingConfig{Enabled: true, Initial: 10, Thereafter: 1, Window: time.Second})
+	sampling := mustSampling(t, inner, SamplingConfig{Enabled: true, Initial: 10, Thereafter: 1, Window: time.Second})
 
 	// CloseAll 应通过 unwrapHandler 递归关闭 inner
 	require.NoError(t, CloseAll(sampling), "CloseAll(sampling) error")
@@ -256,7 +256,7 @@ func TestPropagateErrorHandler_ThroughDecorator(t *testing.T) {
 	defer func() { _ = fh.Close() }()
 
 	// 用 Async 装饰器包裹 FileHandler，然后通过 WithErrorHandler 注入
-	asyncH := WithAsync(fh, AsyncConfig{})
+	asyncH := mustAsync(t, fh, AsyncConfig{})
 	defer func() {
 		if closer, ok := asyncH.(interface{ Close() error }); ok {
 			_ = closer.Close()
@@ -275,7 +275,7 @@ func TestPropagateErrorHandler_ThroughDecorator(t *testing.T) {
 func TestAsyncHandler_GroupPrefix(t *testing.T) {
 	inner, err := NewStdoutHandler(StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
-	ah := WithAsync(inner, AsyncConfig{BufferSize: 64})
+	ah := mustAsync(t, inner, AsyncConfig{BufferSize: 64})
 	grouped := ah.WithGroup("svc").WithAttrs([]slog.Attr{slog.String("id", "1")})
 
 	attrsH, ok := grouped.(*asyncAttrsHandler)
@@ -287,7 +287,7 @@ func TestAsyncHandler_GroupPrefix(t *testing.T) {
 func TestAsyncHandler_AttrsSurviveGroup(t *testing.T) {
 	inner, err := NewStdoutHandler(StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
-	ah := WithAsync(inner, AsyncConfig{BufferSize: 64})
+	ah := mustAsync(t, inner, AsyncConfig{BufferSize: 64})
 	chain := ah.WithAttrs([]slog.Attr{slog.String("service", "api")}).WithGroup("req").WithAttrs([]slog.Attr{slog.String("id", "1")})
 	attrsH, ok := chain.(*asyncAttrsHandler)
 	require.True(t, ok, "expected asyncAttrsHandler, got %T", chain)
@@ -418,7 +418,7 @@ func TestMetricsHandler_Handle(t *testing.T) {
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
 	mm := &mockMetrics{}
-	h := WithMetrics(inner, mm, "test")
+	h := mustMetrics(t, inner, mm, "test")
 
 	logger := slog.New(h)
 	logger.Info("hello")
@@ -430,7 +430,7 @@ func TestMetricsHandler_WithAttrs(t *testing.T) {
 	inner, err := NewStdoutHandler(StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
 	mm := &mockMetrics{}
-	h := WithMetrics(inner, mm, "test")
+	h := mustMetrics(t, inner, mm, "test")
 	child := h.WithAttrs([]slog.Attr{slog.String("k", "v")})
 	require.NotNil(t, child, "WithAttrs returned nil")
 }
@@ -439,7 +439,7 @@ func TestMetricsHandler_WithGroup(t *testing.T) {
 	inner, err := NewStdoutHandler(StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
 	mm := &mockMetrics{}
-	h := WithMetrics(inner, mm, "test")
+	h := mustMetrics(t, inner, mm, "test")
 	child := h.WithGroup("request")
 	require.NotNil(t, child, "WithGroup returned nil")
 }
@@ -448,14 +448,14 @@ func TestMetricsHandler_Unwrap(t *testing.T) {
 	inner, err := NewStdoutHandler(StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
 	mm := &mockMetrics{}
-	h := WithMetrics(inner, mm, "test").(*MetricsHandler)
+	h := mustMetrics(t, inner, mm, "test").(*MetricsHandler)
 	require.Equal(t, inner, h.unwrapHandler(), "unwrapHandler should return inner")
 }
 
 func TestMetricsHandler_NilInner(t *testing.T) {
 	mm := &mockMetrics{}
-	h := WithMetrics(nil, mm, "test")
-	require.Nil(t, h, "WithMetrics(nil, ...) should return nil")
+	_, err := NewMetricsHandler(nil, mm, "test")
+	require.Error(t, err, "NewMetricsHandler(nil, ...) should reject nil inner")
 }
 
 // =============================================================================

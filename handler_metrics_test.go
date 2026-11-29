@@ -54,8 +54,8 @@ func TestMetricsHandler_SurfacesDrops(t *testing.T) {
 	inner := blockingHandler{block: block}
 
 	m := &recordingMetrics{}
-	h := WithMetrics(
-		WithAsync(inner, AsyncConfig{BufferSize: 2}),
+	h := mustMetrics(t,
+		mustAsync(t, inner, AsyncConfig{BufferSize: 2}),
 		m, "test",
 	)
 	defer func() { close(block) }()
@@ -83,7 +83,7 @@ func TestMetricsHandler_SurfacesDrops(t *testing.T) {
 func TestMetricsHandler_MetricsPanicContained(t *testing.T) {
 	var buf mutexBuffer
 	m := &recordingMetrics{panicsOn: "observe"}
-	h := WithMetrics(newContractJSONHandler(&buf, nil), m, "test")
+	h := mustMetrics(t, newContractJSONHandler(&buf, nil), m, "test")
 
 	logger := slog.New(h)
 	logger.Info("must survive")
@@ -115,7 +115,7 @@ func (h *jumpDropHandler) unwrapHandler() slog.Handler        { return nil }
 // Handle call, so a count-based increment under-reports 25:1.
 func TestMetricsHandler_DroppedByMagnitude(t *testing.T) {
 	m := &recordingMetrics{}
-	h := WithMetrics(&jumpDropHandler{}, m, "db")
+	h := mustMetrics(t, &jumpDropHandler{}, m, "db")
 
 	// First Handle: counter still 0, no drop surfaced yet.
 	_ = h.Handle(context.Background(), slog.NewRecord(time.Now(), slog.LevelInfo, "prime", 0))
@@ -203,7 +203,7 @@ func TestSafeMulti_ErrorHandlerAtomic(t *testing.T) {
 func TestMetricsHandler_ClonesShareDropBaseline(t *testing.T) {
 	m := &recordingMetrics{}
 	sink := &jumpDropHandler{}
-	h := WithMetrics(sink, m, "test")
+	h := mustMetrics(t, sink, m, "test")
 
 	// 根视图先解析 counter 并建立基线(此时 Dropped()=0)。
 	_ = h.Handle(context.Background(), slog.NewRecord(time.Now(), slog.LevelInfo, "prime", 0))

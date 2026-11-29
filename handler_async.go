@@ -99,17 +99,6 @@ func NewAsyncHandler(inner slog.Handler, cfg AsyncConfig) (slog.Handler, error) 
 	return h, nil
 }
 
-// WithAsync 是 NewAsyncHandler 的兼容薄包装（0.1.0-26 起）：错误经
-// 默认错误链上报并原样返回 inner——不再静默。新代码用 New*。
-func WithAsync(inner slog.Handler, cfg AsyncConfig) slog.Handler {
-	h, err := NewAsyncHandler(inner, cfg)
-	if err != nil {
-		handlerkit.ReportError(DefaultErrorHandler(), &HandlerError{Component: "async", Operation: "init", Err: err})
-		return inner
-	}
-	return h
-}
-
 // Enabled 实现 slog.Handler。
 func (h *AsyncHandler) Enabled(ctx context.Context, level slog.Level) bool {
 	return h.inner.Enabled(ctx, level)

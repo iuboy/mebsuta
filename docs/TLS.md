@@ -30,7 +30,7 @@ syslog.Config{
 syslogH, err := syslog.NewHandler(syslog.Config{
     Network:    "tcp",
     Address:    "logs.example.com:6514",
-    Secure:     true,
+    TLS:        &mebsuta.TLSConfig{}, // 非 nil 即启用（系统信任池 + 主机名校验）
     Tag:        "myapp",
     Facility:   1,
     Reconnect:  mebsuta.Ptr(true),
@@ -54,10 +54,13 @@ syslogH, err := syslog.NewHandler(syslog.Config{
 
 ## telemetry（OTLP/HTTP）TLS / mTLS
 
-`telemetry.Config` 四件套：`TLSCAFile`（私有 CA，缺省系统池）、
-`TLSCertFile`/`TLSKeyFile`（mTLS 客户端身份，必须成对）、`TLSServerName`
-（SAN 覆写）。裸 `host:port` + TLS 字段升级为 TLS；显式 `http://` + TLS
-字段被 `Validate` 拒绝。MinVersion TLS 1.2（对齐 syslog）。
+`telemetry.Config` 经 `TLS *mebsuta.TLSConfig` 配置（0.1.0-30 起收敛，
+取代早期的 TLSCAFile/TLSCertFile/TLSKeyFile/TLSServerName 四件套）：
+`CAFile`（私有 CA，缺省系统池）、`CertFile`/`KeyFile`（mTLS 客户端身份，
+必须成对）、`ServerName`（SAN 覆写）、`InsecureSkipVerify`（仅接受显式
+https:// 端点，0.1.0-40 起裸 host:port 组合被 Validate 拒绝）。裸
+`host:port` + 任一 TLS 字段升级为 TLS；显式 `http://` + TLS 字段被
+`Validate` 拒绝。MinVersion TLS 1.2（对齐 syslog）。
 
 ## database（PostgreSQL / openGauss）mTLS
 

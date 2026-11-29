@@ -1,9 +1,12 @@
 package telemetry
 
 import (
+	"encoding/json"
+	"math"
 	"testing"
 	"time"
 
+	"github.com/iuboy/mebsuta"
 	"github.com/stretchr/testify/require"
 )
 
@@ -119,4 +122,49 @@ func TestValidateHeaders(t *testing.T) {
 	ok := Config{ServiceName: "s", Endpoint: "https://fwd:4318", Headers: map[string]string{"Authorization": "Bearer t"}}
 	_, err := ok.Validate()
 	require.NoError(t, err, "auth over https is legitimate")
+}
+
+// ---------------------------------------------------------------------------
+// 0.1.0-40 回归
+// ---------------------------------------------------------------------------
+
+// TestValidate_RejectsNaNSamplingRate:NaN 不满足任何比较,域检查曾拦
+// 不住它——NaN 采样率穿透 Validate 进入 SDK sampler。
+func TestValidate_RejectsNaNSamplingRate(t *testing.T) {
+	_, err := Config{ServiceName: "s", Endpoint: "http://x:4318", SamplingRate: math.NaN()}.Validate()
+	require.Error(t, err, "NaN sampling rate must be rejected")
+	var ce *mebsuta.ConfigError
+	require.ErrorAs(t, err, &ce)
+}
+
+// TestValidate_RejectsInsecureSkipVerifyOnBareHost:裸 host:port +
+// InsecureSkipVerify 曾得到一条不校验证书的 TLS 连接——中间人风险在
+// 配置期就该暴露,而非留给运行时告警。
+func TestValidate_RejectsInsecureSkipVerifyOnBareHost(t *testing.T) {
+	_, err := Config{ServiceName: "s", Endpoint: "collector.internal:4318",
+		TLS: &mebsuta.TLSConfig{InsecureSkipVerify: true}}.Validate()
+	require.Error(t, err, "bare host:port + InsecureSkipVerify must be rejected")
+
+	_, err = Config{ServiceName: "s", Endpoint: "http://collector.internal:4318",
+		TLS: &mebsuta.TLSConfig{InsecureSkipVerify: true}}.Validate()
+	require.Error(t, err, "explicit http:// + InsecureSkipVerify must be rejected")
+
+	// 显式 https:// 自签开发形态仍然可用。
+	_, err = Config{ServiceName: "s", Endpoint: "https://collector.internal:4318",
+		TLS: &mebsuta.TLSConfig{InsecureSkipVerify: true}}.Validate()
+	require.NoError(t, err)
+}
+
+// TestConfig_MarshalJSONMasksHeaders（P1 回归）：Headers 的值是 OTLP
+// 认证令牌,反射序列化曾原样进入任何结构化输出;OTelErrorHandler 是
+// 函数字段,曾让 json.Marshal 整体报错——Config 经 slog.Any 记录时
+// 连带触发"单属性失败、整条记录降级"的回退路径。
+func TestConfig_MarshalJSONMasksHeaders(t *testing.T) {
+	c := Config{ServiceName: "svc", Endpoint: "http://x:4318",
+		Headers:          map[string]string{"Authorization": "Bearer SECRET-HDR"},
+		OTelErrorHandler: func(*mebsuta.HandlerError) {}}
+	b, err := json.Marshal(c)
+	require.NoError(t, err, "MarshalJSON must handle the function field")
+	require.NotContains(t, string(b), "SECRET-HDR", "header values must be masked")
+	require.Contains(t, string(b), `"Authorization":"***"`)
 }

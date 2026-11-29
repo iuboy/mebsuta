@@ -27,13 +27,16 @@ func SeverityNumber(level slog.Level) int {
 	}
 }
 
-// LevelName 返回级别的规范文本名称。LevelAudit 渲染为 "AUDIT" 而非
-// slog 默认的数值形式 "ERROR+4"——此前 console(TextHandler)与 OTLP
-// severity text 各自内联处理或直接漏掉，审计记录在两类输出里被渲染
-// 成 "ERROR+4"。这是文本渲染的唯一规范映射（0.1.0-25 起），与
+// LevelName 返回级别的规范文本名称。审计波段（level >= LevelAudit）
+// 渲染为 "AUDIT" 而非 slog 默认的数值形式（"ERROR+4" 等）——此前
+// console(TextHandler)与 OTLP severity text 各自内联处理或直接漏掉，
+// 审计记录在两类输出里被渲染成 "ERROR+4"。0.1.0-40 起以波段而非
+// 精确相等判定：LevelAudit+1 等自定义级别此前渲染 "ERROR+5"、且在
+// JSON 侧不参与审计字段提升，与 OTel 侧的 SeverityNumber（≥ LevelAudit
+// → 21）不一致。这是文本渲染的唯一规范映射（0.1.0-25 起），与
 // SeverityNumber 的数值映射并列。
 func LevelName(level slog.Level) string {
-	if level == LevelAudit {
+	if level >= LevelAudit {
 		return "AUDIT"
 	}
 	return level.String()

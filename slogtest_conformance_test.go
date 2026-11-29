@@ -59,7 +59,7 @@ func TestSlogTestConformance_SamplingHandler(t *testing.T) {
 	slogtest.Run(t,
 		func(*testing.T) slog.Handler {
 			buf = new(bytes.Buffer)
-			return WithSampling(conformanceSink(buf), SamplingConfig{
+			return mustSampling(t, conformanceSink(buf), SamplingConfig{
 				Enabled: true, Initial: 1000, Thereafter: 1000, Window: time.Hour,
 			})
 		},
@@ -80,7 +80,7 @@ func TestSlogTestConformance_MetricsHandler(t *testing.T) {
 	slogtest.Run(t,
 		func(*testing.T) slog.Handler {
 			buf = new(bytes.Buffer)
-			return WithMetrics(conformanceSink(buf), noopMetrics{}, "conformance")
+			return mustMetrics(t, conformanceSink(buf), noopMetrics{}, "conformance")
 		},
 		func(t *testing.T) map[string]any { return parseLastSinkLine(t, buf) },
 	)
@@ -95,7 +95,7 @@ func TestSlogTestConformance_ContextExtractor(t *testing.T) {
 	slogtest.Run(t,
 		func(*testing.T) slog.Handler {
 			buf = new(bytes.Buffer)
-			return WithContextExtractor(conformanceSink(buf), extract)
+			return mustExtractor(t, conformanceSink(buf), extract)
 		},
 		func(t *testing.T) map[string]any { return parseLastSinkLine(t, buf) },
 	)

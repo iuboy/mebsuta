@@ -34,7 +34,9 @@ package telemetry
 
 import (
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"strings"
 	"time"
@@ -123,7 +125,12 @@ type Config struct {
 	// nil → mebsuta.DefaultErrorHandler()。仅在启用 SetGlobal 时接线——
 	// otel.SetErrorHandler 是全局的，SetGlobal=false 的部署自行管理
 	// 其 otel 全局状态。
-	OTelErrorHandler mebsuta.ErrorHandler
+	//
+	// json:"-"：函数字段不可 JSON 编码——nil 命名函数类型同样被
+	// encoding/json 拒绝（UnsupportedTypeError），缺省时曾让
+	// json.Marshal(Config) 整体报错，Config 经 slog.Any 记录时连带
+	// 触发"单属性失败、整条记录降级"的回退路径（0.1.0-40）。
+	OTelErrorHandler mebsuta.ErrorHandler `json:"-"`
 	// SetGlobal 把已启动的 provider 与 W3C propagator 注册到 otel
 	// 全局，使 otel.Tracer/Meter/Logger 及读取全局的插桩（otelgin、
 	// otelhttp、……）能拿到它们。nil → true。无论此设置如何，
@@ -154,9 +161,14 @@ func (c Config) Validate() (Config, error) {
 		return Config{}, &mebsuta.ConfigError{Field: "ServiceName", Msg: "配置了后端时必填（无名资源下游不可查询）"}
 	}
 	if c.Database != nil {
-		if err := c.Database.validate(); err != nil {
+		// 0.1.0-40：validate 改为值接收者返回规范化副本——此前指针
+		// 接收者直接改写调用方的 *DatabaseConfig（补默认表名），与
+		// 本函数"返回规范化副本（不修改调用方）"的注释相矛盾。
+		db, err := c.Database.validate()
+		if err != nil {
 			return Config{}, err
 		}
+		c.Database = &db
 	}
 	if _, _, err := canonicalEndpoint(c.Endpoint); err != nil {
 		return Config{}, &mebsuta.ConfigError{Field: "Endpoint", Msg: err.Error()}
@@ -168,6 +180,11 @@ func (c Config) Validate() (Config, error) {
 		return Config{}, err
 	}
 	// 仅 -1 表示 NeverSample；(0, 1] 为比例；(-1, 0) 开区间无语义，拒绝。
+	// NaN 不满足任何比较（NaN < -1 为 false 等），此前的域检查拦不住
+	// 它——NaN 采样率会穿透 Validate 进入 SDK sampler（0.1.0-40）。
+	if math.IsNaN(c.SamplingRate) {
+		return Config{}, &mebsuta.ConfigError{Field: "SamplingRate", Msg: "must not be NaN"}
+	}
 	if (c.SamplingRate < -1) || (c.SamplingRate > 1) || (c.SamplingRate < 0 && c.SamplingRate > -1) {
 		return Config{}, &mebsuta.ConfigError{Field: "SamplingRate", Msg: fmt.Sprintf("%v 超出合法域 {-1} ∪ [0, 1]（-1 = NeverSample）", c.SamplingRate)}
 	}
@@ -239,18 +256,25 @@ func validHeaderFieldName(s string) bool {
 }
 
 // validateTLS 校验 TLS 字段交叉规则：显式 http:// 端点与 TLS 凭据自相
-// 矛盾；客户端身份必须证书/私钥成对。
+// 矛盾；客户端身份必须证书/私钥成对；InsecureSkipVerify 只接受显式
+// https:// 端点（0.1.0-40）——裸 host:port + InsecureSkipVerify 会以
+// "升级为 TLS"的路径得到一条不校验证书的连接（LAN 明文默认被覆盖），
+// 中间人风险在配置期就该暴露，而不是留给运行时告警。
 func (c Config) validateTLS() error {
 	if !c.tlsActive() {
 		return nil
 	}
-	if lower := strings.ToLower(c.Endpoint); strings.HasPrefix(lower, "http://") {
+	lower := strings.ToLower(c.Endpoint)
+	if strings.HasPrefix(lower, "http://") {
 		return &mebsuta.ConfigError{Field: "Endpoint", Msg: fmt.Sprintf("%q 显式 http:// 但配置了 TLS 凭据（去掉 TLS 字段或改用 https://）", c.Endpoint)}
 	}
 	// 成对校验前置到 Validate(LoadTLSConfig 亦有同规则,供独立使用方
 	// 防御)——fail-fast 约定:半配置在构造期暴露,不等到导出期。
 	if (c.TLS.CertFile == "") != (c.TLS.KeyFile == "") {
 		return &mebsuta.ConfigError{Field: "TLS", Msg: "CertFile 与 KeyFile 必须成对设置"}
+	}
+	if c.TLS.InsecureSkipVerify && !strings.HasPrefix(lower, "https://") {
+		return &mebsuta.ConfigError{Field: "TLS", Msg: "InsecureSkipVerify 仅接受显式 https:// 端点（裸 host:port 会静默升级为不校验证书的 TLS；自签环境请配置 CAFile 而非跳过校验）"}
 	}
 
 	return nil
@@ -268,6 +292,26 @@ func (c Config) buildTLS() (*tls.Config, error) {
 		return nil, fmt.Errorf("telemetry: %w", err)
 	}
 	return cfg, nil
+}
+
+// MarshalJSON 渲染脱敏副本（0.1.0-40）：默认反射序列化有两条泄漏/失败
+// 面——Headers 的值（OTLP 认证令牌）原样进入任何结构化输出；OTelErrorHandler
+// 是函数字段，会让 json.Marshal 整体报错（Config 经 slog.Any 记录时曾
+// 连带触发"单属性失败、整条记录降级"的回退路径）。DSN 由
+// DatabaseConfig 自身的 MarshalJSON 脱敏。
+func (c Config) MarshalJSON() ([]byte, error) {
+	// 类型转换剥掉 MarshalJSON 方法，避免递归；OTelErrorHandler 由
+	// 字段标签 json:"-" 排除（nil 命名函数类型同样被 encoding/json 拒绝）。
+	type plain Config
+	p := plain(c)
+	if p.Headers != nil {
+		h := make(map[string]string, len(p.Headers))
+		for k := range p.Headers {
+			h[k] = "***"
+		}
+		p.Headers = h
+	}
+	return json.Marshal(p)
 }
 
 // canonicalEndpoint 把 Config.Endpoint 规范化为 OTLP/HTTP exporter 所期望

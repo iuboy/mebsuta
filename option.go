@@ -11,13 +11,14 @@ import (
 type HandlerOption func(*handlerOptions) error
 
 type handlerOptions struct {
-	handlers     []slog.Handler
-	middlewares  []func(slog.Handler) slog.Handler
+	handlers []slog.Handler
+	// middlewares 是链式装饰器：应用时拿到已组装的内层 handler，
+	// 返回包装结果或构造错误（0.1.0-40 起错误经 New 传播——此前
+	// 双重缓冲检测失败只写 stderr，New 仍返回成功，异步装饰器静默
+	// 缺席；With* 兼容包装一并删除，见 MIGRATION.md）。
+	middlewares  []func(slog.Handler) (slog.Handler, error)
 	errorHandler ErrorHandler
 	planes       []planeOption
-	// err 收集中间件闭包内的构造错误(Use* 经 New* 构造,闭包本身
-	// 无错误返回)——buildHandler 应用完全部选项后统一检查。
-	err error
 }
 
 // planeOption 是 UsePlane 声明的平面:name 命名,opts 为该平面链的
@@ -71,8 +72,8 @@ func UseAsync(cfg AsyncConfig) HandlerOption {
 		if _, err := cfg.Validate(); err != nil {
 			return err
 		}
-		o.middlewares = append(o.middlewares, func(inner slog.Handler) slog.Handler {
-			return WithAsync(inner, cfg)
+		o.middlewares = append(o.middlewares, func(inner slog.Handler) (slog.Handler, error) {
+			return NewAsyncHandler(inner, cfg)
 		})
 		return nil
 	}
@@ -81,8 +82,8 @@ func UseAsync(cfg AsyncConfig) HandlerOption {
 // UseSampling 为 handler 链包裹时间窗口采样。
 func UseSampling(cfg SamplingConfig) HandlerOption {
 	return func(o *handlerOptions) error {
-		o.middlewares = append(o.middlewares, func(inner slog.Handler) slog.Handler {
-			return WithSampling(inner, cfg)
+		o.middlewares = append(o.middlewares, func(inner slog.Handler) (slog.Handler, error) {
+			return NewSamplingHandler(inner, cfg)
 		})
 		return nil
 	}
@@ -91,8 +92,13 @@ func UseSampling(cfg SamplingConfig) HandlerOption {
 // UseMetrics 为 handler 链包裹 Prometheus 指标采集。
 func UseMetrics(m HandlerMetrics, name string) HandlerOption {
 	return func(o *handlerOptions) error {
-		o.middlewares = append(o.middlewares, func(inner slog.Handler) slog.Handler {
-			return WithMetrics(inner, m, name)
+		// fail-fast：nil 观测面此前静默缺席（仅 stderr 一行），
+		// New 仍返回成功——调用方拿到的链没有指标（0.1.0-40 起拒绝）。
+		if m == nil {
+			return &ConfigError{Field: "UseMetrics", Msg: "metrics cannot be nil"}
+		}
+		o.middlewares = append(o.middlewares, func(inner slog.Handler) (slog.Handler, error) {
+			return NewMetricsHandler(inner, m, name)
 		})
 		return nil
 	}
@@ -101,8 +107,13 @@ func UseMetrics(m HandlerMetrics, name string) HandlerOption {
 // UseContextExtractor 向每条日志记录注入从 context 提取的属性。
 func UseContextExtractor(extract ContextExtractor) HandlerOption {
 	return func(o *handlerOptions) error {
-		o.middlewares = append(o.middlewares, func(inner slog.Handler) slog.Handler {
-			return WithContextExtractor(inner, extract)
+		// fail-fast：nil 提取器此前静默缺席（仅 stderr 一行），
+		// New 仍返回成功——context 属性从未注入（0.1.0-40 起拒绝）。
+		if extract == nil {
+			return &ConfigError{Field: "UseContextExtractor", Msg: "extractor cannot be nil"}
+		}
+		o.middlewares = append(o.middlewares, func(inner slog.Handler) (slog.Handler, error) {
+			return NewContextExtractorHandler(inner, extract)
 		})
 		return nil
 	}
@@ -121,20 +132,29 @@ func WithErrorHandler(fn ErrorHandler) HandlerOption {
 
 // buildHandler 根据选项构建 slog.Handler。0 个 handler 时使用默认的 stdout JSON logger。
 // 含 UsePlane 时返回平面路由器(默认链由顶层选项构建,平面链各自独立构建)。
+//
+// 0.1.0-40：任一选项或中间件失败时，此前已构建的 handler 一律关闭后
+// 再返回错误——此前 UseFile(合法) + UseFile(非法) 的失败构造曾泄漏已
+// 打开的文件描述符（100 次失败构造泄漏 200 个 fd，实验复现）。
 func buildHandler(opts ...HandlerOption) (slog.Handler, error) {
 	o := &handlerOptions{}
 	for _, opt := range opts {
 		if err := opt(o); err != nil {
+			closeHandlers(o.handlers)
 			return nil, err
 		}
-	}
-	if o.err != nil {
-		return nil, o.err
 	}
 	if len(o.planes) > 0 {
 		return buildPlaneRouter(o)
 	}
 	return buildChain(o)
+}
+
+// closeHandlers 关闭一批已构建的 handler（构造失败清理）。
+func closeHandlers(handlers []slog.Handler) {
+	for _, h := range handlers {
+		_ = CloseAll(h)
+	}
 }
 
 // buildChain 由单个选项集构建一条 handler 链(fanout → 中间件 → 错误
@@ -160,9 +180,15 @@ func buildChain(o *handlerOptions) (slog.Handler, error) {
 	}
 	handler := safeMultiHandler(o.handlers, eh)
 
-	// 应用中间件：后声明的包裹在最外层
+	// 应用中间件：后声明的包裹在最外层。任一层失败即关闭已组装的
+	// 链（unwrap 遍历会触达全部内层资源）并返回错误——不再静默降级。
 	for _, mw := range o.middlewares {
-		handler = mw(handler)
+		next, err := mw(handler)
+		if err != nil {
+			_ = CloseAll(handler)
+			return nil, err
+		}
+		handler = next
 	}
 
 	// 向所有层传播错误处理器
@@ -185,6 +211,8 @@ func buildPlaneRouter(o *handlerOptions) (slog.Handler, error) {
 	for _, p := range o.planes {
 		ph, err := buildChain(p.opts)
 		if err != nil {
+			// 失败清理：默认链与此前建成的平面链一并关闭（0.1.0-40）。
+			closeHandlers(chains)
 			return nil, fmt.Errorf("plane %q: %w", p.name, err)
 		}
 		planes[p.name] = ph

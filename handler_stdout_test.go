@@ -56,17 +56,20 @@ func TestStdoutHandler_NoBudgetConsoleUnlimited(t *testing.T) {
 	require.Greater(t, len(buf.String()), 2048, "unlimited budget must not touch the line")
 }
 
-// TestStdoutConfig_MaxRecordBytesValidation:C4 配置校验——负值拒绝、
-// 超上限钳制。
+// TestStdoutConfig_MaxRecordBytesValidation:C4 配置校验——负值与超上限
+// 拒绝（0.1.0-40 起钳制改为 fail-fast）、过小正值拒绝（envelope 兑现
+// 不了承诺）、0 = 不限。
 func TestStdoutConfig_MaxRecordBytesValidation(t *testing.T) {
 	_, err := StdoutConfig{MaxRecordBytes: -1}.Validate()
 	require.Error(t, err, "negative budget must be rejected")
 
-	cfg, err := StdoutConfig{MaxRecordBytes: 1 << 30}.Validate()
-	require.NoError(t, err)
-	require.LessOrEqual(t, cfg.MaxRecordBytes, 8*1024*1024, "oversized budget must be clamped")
+	_, err = StdoutConfig{MaxRecordBytes: 1 << 30}.Validate()
+	require.Error(t, err, "oversized budget must be rejected")
 
-	cfg, err = StdoutConfig{}.Validate()
+	_, err = StdoutConfig{MaxRecordBytes: 64}.Validate()
+	require.Error(t, err, "budget below the envelope floor must be rejected")
+
+	cfg, err := StdoutConfig{}.Validate()
 	require.NoError(t, err)
 	require.Equal(t, 0, cfg.MaxRecordBytes, "default must be unlimited")
 }
@@ -76,7 +79,6 @@ func TestFileConfig_MaxRecordBytesValidation(t *testing.T) {
 	_, err := FileConfig{MaxRecordBytes: -1}.Validate()
 	require.Error(t, err, "negative budget must be rejected")
 
-	cfg, err := FileConfig{MaxRecordBytes: 1 << 30}.Validate()
-	require.NoError(t, err)
-	require.LessOrEqual(t, cfg.MaxRecordBytes, 8*1024*1024, "oversized budget must be clamped")
+	_, err = FileConfig{MaxRecordBytes: 1 << 30}.Validate()
+	require.Error(t, err, "oversized budget must be rejected")
 }

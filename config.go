@@ -34,21 +34,32 @@ const (
 	DefaultSamplingThereafter = 10
 	DefaultSamplingWindow     = time.Second
 
-	// recordBytesCap 钳制 StdoutConfig/FileConfig.MaxRecordBytes 的
+	// recordBytesCap 限制 StdoutConfig/FileConfig.MaxRecordBytes 的
 	// 上限（C4：编码层大小预算）。与 database.MaxRecordBytesCap 同值
 	// ——单条记录的常驻内存上界不应随调用方失误而无界。
 	recordBytesCap = 8 * 1024 * 1024
+
+	// minRecordBytes 是 MaxRecordBytes 的下限。time(RFC3339Nano 可达
+	// ~35 字节) + level + message + attributes 的 envelope 最坏情况
+	// 约 90 字节，再小的预算无法兑现"编码后行不超预算"的承诺——
+	// 64 字节预算曾产出 99 字节的行（0.1.0-40，实验复现）。小于下限
+	// 的正值以 *ConfigError 拒绝（fail-fast，不静默钳制）。
+	minRecordBytes = 128
 )
 
-// clampRecordBytes 校验并钳制 MaxRecordBytes：负值是配置错误；超过
-// 上限的值钳制到 recordBytesCap；0 = 不限（合法且是默认——编码层
-// 预算默认关闭，与既有行为零差异）。
+// clampRecordBytes 校验 MaxRecordBytes：负值与小于下限的正值是配置
+// 错误；超过上限的值同样拒绝（0.1.0-40 起钳制改为 fail-fast，与
+// SPEC 契约第 6 条一致）；0 = 不限（合法且是默认——编码层预算默认
+// 关闭，与既有行为零差异）。
 func clampRecordBytes(v int) (int, error) {
 	if v < 0 {
 		return 0, &ConfigError{Field: "MaxRecordBytes", Msg: "must be >= 0 (0 = unlimited)"}
 	}
+	if v > 0 && v < minRecordBytes {
+		return 0, &ConfigError{Field: "MaxRecordBytes", Msg: fmt.Sprintf("must be 0 (unlimited) or >= %d (the envelope alone needs that much)", minRecordBytes)}
+	}
 	if v > recordBytesCap {
-		return recordBytesCap, nil
+		return 0, &ConfigError{Field: "MaxRecordBytes", Msg: fmt.Sprintf("max record bytes %d exceeds maximum %d", v, recordBytesCap)}
 	}
 	return v, nil
 }
@@ -61,10 +72,18 @@ type FileConfig struct {
 	Timezone *time.Location // 日志时间展示时区，nil 用 UTC。
 	// MaxRecordBytes 限制单条记录编码后的大小（字节，含换行）。
 	// 0 = 不限（默认）。JSON 路径超限时 attributes 整体替换为
-	// _truncated 标记、消息 UTF-8 安全截断；console 路径超限行
-	// 文本截断并追加 [truncated] 标记。超过 recordBytesCap 的值
-	// 由 Validate 钳制。
+	// _truncated 标记、消息 UTF-8 安全截断（source 先被丢弃换出
+	// 空间）；console 路径超限行文本截断并追加 [truncated] 标记。
+	// 负值与小于 minRecordBytes 的正值被 Validate 拒绝；超过
+	// recordBytesCap 的值同样拒绝（0.1.0-40 起不再钳制）。
 	MaxRecordBytes int
+	// AddSource 在 JSON 输出中附带 "source"（调用点 file:line func）。
+	// 默认关闭（0.1.0-40）：source 此前无条件开启且不可关——与 slog
+	// 官方 handler 的默认行为相反，每条记录都付出调用点解析的代价。
+	// 开启后按调用点 PC 缓存，解析每点至多一次。console 路径经
+	// slog.TextHandler 的 AddSource 支持。需要调用点归因的部署显式
+	// 打开。
+	AddSource bool
 }
 
 // Validate 返回应用默认值后的规范化副本。
@@ -99,6 +118,9 @@ type StdoutConfig struct {
 	// MaxRecordBytes 限制单条记录编码后的大小（字节，含换行）。
 	// 语义与 FileConfig.MaxRecordBytes 一致；0 = 不限（默认）。
 	MaxRecordBytes int
+	// AddSource 在输出中附带 "source"（调用点 file:line func）。
+	// 语义与 FileConfig.AddSource 一致；默认关闭（0.1.0-40 起）。
+	AddSource bool
 }
 
 // Validate 检查必填字段并返回应用默认值后的规范化副本。

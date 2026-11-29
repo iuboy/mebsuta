@@ -132,7 +132,7 @@ func (c Config) Validate() (Config, error) {
 	if c.BatchSize <= 0 {
 		c.BatchSize = 100
 	} else if c.BatchSize > maxBatchSize {
-		c.BatchSize = maxBatchSize
+		return Config{}, &mebsuta.ConfigError{Field: "BatchSize", Msg: fmt.Sprintf("batch size %d exceeds maximum %d", c.BatchSize, maxBatchSize)}
 	}
 	if c.BatchInterval <= 0 {
 		c.BatchInterval = 5 * time.Second
@@ -150,13 +150,19 @@ func (c Config) Validate() (Config, error) {
 	if c.RetryDelay <= 0 {
 		c.RetryDelay = 500 * time.Millisecond
 	}
+	// 0.1.0-40：钳制改为拒绝（fail-fast 统一，SPEC 契约第 6 条）——
+	// 误配的数分钟重试延迟此前被静默压到 30s，配置现场不可见。
 	if c.RetryDelay > MaxRetryDelay {
-		c.RetryDelay = MaxRetryDelay
+		return Config{}, &mebsuta.ConfigError{Field: "RetryDelay", Msg: fmt.Sprintf("retry delay %v exceeds maximum %v", c.RetryDelay, MaxRetryDelay)}
 	}
-	if c.MaxRecordBytes <= 0 {
+	// 0.1.0-40：负值从"静默取默认"改为拒绝；超上限从钳制改为拒绝。
+	if c.MaxRecordBytes < 0 {
+		return Config{}, &mebsuta.ConfigError{Field: "MaxRecordBytes", Msg: "must be >= 0 (0 selects the default)"}
+	}
+	if c.MaxRecordBytes == 0 {
 		c.MaxRecordBytes = DefaultMaxRecordBytes
 	} else if c.MaxRecordBytes > MaxRecordBytesCap {
-		c.MaxRecordBytes = MaxRecordBytesCap
+		return Config{}, &mebsuta.ConfigError{Field: "MaxRecordBytes", Msg: fmt.Sprintf("max record bytes %d exceeds maximum %d", c.MaxRecordBytes, MaxRecordBytesCap)}
 	}
 	if c.ErrorTimeout <= 0 {
 		c.ErrorTimeout = time.Second
@@ -204,10 +210,17 @@ func (c Config) Sanitize() Config {
 // MarshalJSON 渲染脱敏副本(B19):json.Marshal(Config) 此前走默认
 // 反射序列化,原始 DSN 原样落进任何结构化输出——String/GoString 的
 // 脱敏挡不住这一条渲染路径。
+//
+// 0.1.0-40：IntegritySigner 一并置 nil。signer 是调用方注入的接口值，
+// 反射序列化会展开其导出字段——签名密钥曾以 base64 形式出现在
+// json.Marshal 的产物里（实验复现）。String/GoString 只打印算法名的
+// 纪律在 JSON 路径保持一致。
 func (c Config) MarshalJSON() ([]byte, error) {
 	// 类型转换剥掉 MarshalJSON 方法,避免对 Sanitize() 的递归。
 	type plain Config
-	return json.Marshal(plain(c.Sanitize()))
+	p := plain(c.Sanitize())
+	p.IntegritySigner = nil
+	return json.Marshal(p)
 }
 
 // String 实现 fmt.Stringer，DSN 凭据已脱敏，因此

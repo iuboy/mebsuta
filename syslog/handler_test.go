@@ -243,27 +243,55 @@ func TestSanitizeSDName(t *testing.T) {
 // truncateUTF8 薄委托）。
 
 // =============================================================================
-// truncateJSON
+// truncateJSONPayload（0.1.0-40 取代事后文本切割的 truncateJSON：
+// 结构化裁剪保证 envelope 完整、输出恒为合法 JSON）
 // =============================================================================
 
-func TestTruncateJSON_ShortEnough(t *testing.T) {
-	input := `{"key":"value"}`
-	got := truncateJSON(input, 100)
-	require.Equal(t, input, got, "should not truncate short JSON")
+func TestTruncateJSONPayload_ShortEnough(t *testing.T) {
+	logData := map[string]any{"time": "t", "level": "INFO", "message": "hi", "attributes": map[string]any{}}
+	got := truncateJSONPayload(logData, 1000)
+	require.LessOrEqual(t, len(got), 1000)
+	var v map[string]any
+	require.NoError(t, json.Unmarshal(got, &v), "output must be valid JSON")
+	require.Equal(t, "hi", v["message"], "short payload passes through unchanged")
 }
 
-func TestTruncateJSON_Truncates(t *testing.T) {
-	input := `{"message":"` + strings.Repeat("a", 200) + `"}`
-	got := truncateJSON(input, 50)
-	require.LessOrEqual(t, len(got), 50, "truncated JSON length > max 50")
+func TestTruncateJSONPayload_KeepsEnvelope(t *testing.T) {
+	// 大字符串属性被值级预裁剪,level/message/time 四键原样保留——
+	// 此前的文本切割曾让大属性把 level/message/time 整体挤出输出。
+	logData := map[string]any{
+		"time": "t", "level": "WARN", "message": "important message",
+		"attributes": map[string]any{"big": strings.Repeat("a", 10000)},
+	}
+	got := truncateJSONPayload(logData, maxMsgSize)
+	var v map[string]any
+	require.NoError(t, json.Unmarshal(got, &v), "output must be valid JSON")
+	for _, k := range []string{"time", "level", "message", "attributes"} {
+		require.Contains(t, v, k, "envelope key %q must survive truncation", k)
+	}
+	require.Equal(t, "WARN", v["level"])
+	require.Equal(t, "important message", v["message"])
+	attrs := v["attributes"].(map[string]any)
+	require.Equal(t, true, attrs["_truncated"], "value-level trim must set the marker")
+	require.LessOrEqual(t, len(attrs["big"].(string)), maxMsgSize/2, "oversized value must be trimmed")
+	require.LessOrEqual(t, len(got), maxMsgSize, "payload must fit the budget")
 }
 
-func TestTruncateJSON_BalancesBrackets(t *testing.T) {
-	input := `{"outer":{"inner":"` + strings.Repeat("x", 200) + `"}}`
-	got := truncateJSON(input, 80)
-	// 应关闭所有未闭合括号
-	require.True(t, strings.HasPrefix(got, `{"outer":{"inner":"`),
-		"unexpected prefix: %s", got[:min(len(got), 30)])
+func TestTruncateJSONPayload_FallsBackToMarker(t *testing.T) {
+	// 不可测的复合载荷(数值数组)曾让文本切割产出非法 JSON;结构化
+	// 兜底把 attributes 整体换成标记、消息减半,恒为合法 JSON。
+	logData := map[string]any{
+		"time": "t", "level": "WARN", "message": strings.Repeat("m", 6000),
+		"attributes": map[string]any{"nums": make([]int, 3000)},
+	}
+	got := truncateJSONPayload(logData, maxMsgSize)
+	require.LessOrEqual(t, len(got), maxMsgSize, "payload must fit the budget")
+	var v map[string]any
+	require.NoError(t, json.Unmarshal(got, &v), "output must be valid JSON")
+	require.Equal(t, "WARN", v["level"], "envelope level must survive")
+	require.Less(t, len(v["message"].(string)), 6000, "message must be truncated to make room")
+	attrs := v["attributes"].(map[string]any)
+	require.Equal(t, true, attrs["_truncated"], "wholesale fallback must set the marker")
 }
 
 // =============================================================================
@@ -1208,22 +1236,28 @@ func TestFormatStructuredMessage_LeadingBracketIsMSG(t *testing.T) {
 	require.NotContains(t, out, `[origin ip="9.9.9.9"] [mebsuta`, "raw bracket prefix would parse as forged SD")
 }
 
-// TestTruncateJSON_EscapeSafe:JSON 截断不得产出非法输出(B17)——切口
-// 落在转义序列中间(悬空 `\` 或被切断的 `\uXXXX`)会与 "..." 后缀
-// 组成非法转义。
-func TestTruncateJSON_EscapeSafe(t *testing.T) {
+// TestTruncateJSONPayload_EscapeSafe:转义密集与多字节载荷在各级预算
+// 下都产出合法 JSON 且不超预算(B17 的继承者,0.1.0-40 起作用于结构化
+// 裁剪而非事后文本切割)。
+func TestTruncateJSONPayload_EscapeSafe(t *testing.T) {
 	payloads := []string{
-		`{"m":"` + strings.Repeat(`\u003c`, 500) + `"}`,   // \uXXXX 转义密集
-		`{"m":"` + strings.Repeat(`\`, 1000) + `"}`,       // 反斜杠密集
-		`{"m":"` + strings.Repeat(`\n`, 1000) + `"}`,      // \n 转义密集
-		`{"m":"` + strings.Repeat("😀", 500) + `"}`,        // 原生 4 字节 rune
-		`{"k":"` + strings.Repeat(`a\u003c`, 300) + `b"}`, // \u 前导切断
-		`{"m":"` + strings.Repeat("a", 2000) + `"}`,       // 纯文本基线
+		strings.Repeat(`\u003c`, 500),   // \uXXXX 转义密集(字面文本)
+		strings.Repeat(`\`, 1000),       // 反斜杠密集
+		strings.Repeat("😀", 500),        // 原生 4 字节 rune
+		strings.Repeat("a\u003cb", 300), // 混合
+		strings.Repeat("a", 2000),       // 纯文本基线
 	}
-	for i, s := range payloads {
-		for _, size := range []int{64, 128, 256, 512, 1024} {
-			out := truncateJSON(s, size)
-			require.True(t, json.Valid([]byte(out)),
+	for i, p := range payloads {
+		// 预算下限取 128：envelope(time/level/message/attributes) 自身
+		// 约 71 字节,更小的预算物理上放不下(生产预算是 4096 的帧上限,
+		// 远高于此)。
+		for _, size := range []int{128, 256, 512, 1024} {
+			logData := map[string]any{
+				"time": "t", "level": "INFO", "message": p,
+				"attributes": map[string]any{"v": p},
+			}
+			out := truncateJSONPayload(logData, size)
+			require.True(t, json.Valid(out),
 				"payload %d truncated to %d bytes is not valid JSON: %q", i, size, out)
 			require.LessOrEqual(t, len(out), size, "truncation budget respected")
 		}
@@ -1252,4 +1286,68 @@ func TestHandler_ZeroValueSafeSurface(t *testing.T) {
 	require.NoError(t, h.Close())
 	require.Error(t, h.Handle(context.Background(),
 		slog.NewRecord(time.Now(), slog.LevelInfo, "x", 0)))
+}
+
+// ---------------------------------------------------------------------------
+// 0.1.0-40 回归
+// ---------------------------------------------------------------------------
+
+// TestHandler_JSONInMessage_PromotesAuditFields（P2 回归）：SPEC 声称
+// "嵌入 syslog 的 JSON 使用相同契约",但 JSON-in-message 路径曾把全部
+// 属性平铺进 attributes——审计波段的顶层 event_type/actor/success 在
+// syslog 输出中永远查不到(代码阅读确认)。提升必须与根包同一信任锚:
+// 仅审计波段(>= LevelAudit)生效。
+func TestHandler_JSONInMessage_PromotesAuditFields(t *testing.T) {
+	h := newTestHandler(t)
+	entry := logEntry{
+		Time:    time.Now(),
+		Level:   mebsuta.LevelAudit,
+		Message: "user login",
+		Attrs: []slog.Attr{
+			slog.String("event_type", "login"),
+			slog.String("actor", "user:42"),
+			slog.Bool("success", true),
+			slog.String("ip", "127.0.0.1"),
+		},
+	}
+	out := h.formatJSONMessage(entry, entry.Time, 12, "host", 123)
+
+	// 抽出 MSG 部分(第五个 "-" 空格分隔字段之后的 payload)。
+	i := strings.Index(out, " - - ")
+	require.GreaterOrEqual(t, i, 0, "RFC5424 header missing")
+	payload := strings.TrimSpace(out[i+len(" - - "):])
+
+	var v map[string]any
+	require.NoError(t, json.Unmarshal([]byte(payload), &v), "payload must be valid JSON")
+	require.Equal(t, "login", v["event_type"], "audit band must promote event_type to top level")
+	require.Equal(t, "user:42", v["actor"])
+	require.Equal(t, true, v["success"])
+	attrs := v["attributes"].(map[string]any)
+	require.Equal(t, "127.0.0.1", attrs["ip"], "non-contract attrs stay in attributes")
+	require.NotContains(t, attrs, "actor", "promoted keys leave attributes")
+
+	// 非审计波段:同样的键不得提升(普通日志站点不能伪造审计字段)。
+	entry.Level = slog.LevelWarn
+	out = h.formatJSONMessage(entry, entry.Time, 12, "host", 123)
+	i = strings.Index(out, " - - ")
+	payload = strings.TrimSpace(out[i+len(" - - "):])
+	v = map[string]any{} // Unmarshal 合并进既有 map:必须重置,否则首轮键残留
+	require.NoError(t, json.Unmarshal([]byte(payload), &v))
+	require.NotContains(t, v, "event_type", "non-audit records must not promote")
+	require.NotContains(t, v, "actor")
+	require.Equal(t, "user:42", v["attributes"].(map[string]any)["actor"])
+}
+
+// TestEscapeSDValue_UnicodeLineBreaks（P2 回归）：SD-PARAM 的注入面与
+// MSG 路径(safeMessageForLog)不一致——U+2028/2029 与 NEL 此前原样
+// 通过 SD-PARAM,依赖行终止的接收端可被走私伪造帧。
+func TestEscapeSDValue_UnicodeLineBreaks(t *testing.T) {
+	in := "a\x1bb\u2028c\u2029d" + string(rune(0x85)) + "e\x7f"
+	out := escapeSDValue(in)
+	require.NotContains(t, out, "\x1b")
+	require.NotContains(t, out, "\u2028")
+	require.NotContains(t, out, "\u2029")
+	require.NotContains(t, out, string(rune(0x85)))
+	require.NotContains(t, out, "\x7f")
+	require.Equal(t, "a b c d e ", out, "every unsafe rune becomes a single space")
 }

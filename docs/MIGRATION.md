@@ -4,7 +4,16 @@
 旧世系（v0.1.0–v0.8.0 及 monorepo 时代）无兼容关系，迁移说明见 CHANGELOG
 末尾的历史记录。
 
-## 当前破坏性变更迁移（v0.1.0-21…39）
+## 当前破坏性变更迁移（v0.1.0-21…40）
+
+### v0.1.0-40：全量审查修复
+- `WithAsync`/`WithSampling`/`WithMetrics`/`WithContextExtractor` 删除（静默降级与 fail-fast 不相容）：手工包装用 `NewAsyncHandler` 等 `New*`；链式组合继续用 `Use*` 顶层选项——装饰器构造错误现在经 `New` 传播。
+- `StdoutConfig`/`FileConfig` 新增 `AddSource`（默认关闭）：JSON 输出的 `source` 键默认不再出现，需要调用点归因的部署显式开启。
+- 钳制改拒绝：database `BatchSize`/`RetryDelay`/`MaxRecordBytes`、mbta `BatchSize`/`RetryDelay`/`MaxRetries`、根包 `MaxRecordBytes` 超上限——越界值以 `*ConfigError` 拒绝（`MaxRecordBytes` 另有 128 字节下限）。
+- AUDIT 波段化：`level >= LevelAudit` 渲染 "AUDIT" 并参与审计字段提升。
+- audit：`event_type` 键值对前置到属性首位；悬空键透传为 `!BADKEY`；空 `EventType` 回退 `system`。
+- database：`Dropped()` 不再包含超限截断（改查 `Truncated()`）。
+- JSON 属性值净化：非法 UTF-8 → U+FFFD、NUL 剥除/转义改写（合法输入零差异）。
 
 ### v0.1.0-22：错误处理器形态
 - `DefaultErrorHandler` 读写改函数：读 `DefaultErrorHandler()`、写

@@ -84,8 +84,8 @@ func TestChain_SamplingAsyncStdout(t *testing.T) {
 	var buf chainBuf
 	stdout, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
-	sampled := WithSampling(stdout, SamplingConfig{Enabled: true, Initial: 5, Thereafter: 3, Window: time.Second})
-	async := WithAsync(sampled, AsyncConfig{BufferSize: 64})
+	sampled := mustSampling(t, stdout, SamplingConfig{Enabled: true, Initial: 5, Thereafter: 3, Window: time.Second})
+	async := mustAsync(t, sampled, AsyncConfig{BufferSize: 64})
 	logger := slog.New(async)
 
 	for i := range 20 {
@@ -123,8 +123,8 @@ func TestChain_SamplingAsyncFile(t *testing.T) {
 	fileH, err := NewFileHandler(filerotate.Config{Path: filepath.Join(dir, "test.log"), MaxSizeMB: 10}, FileConfig{})
 	require.NoError(t, err)
 
-	sampled := WithSampling(fileH, SamplingConfig{Enabled: true, Initial: 100, Thereafter: 10, Window: time.Second})
-	async := WithAsync(sampled, AsyncConfig{BufferSize: 64})
+	sampled := mustSampling(t, fileH, SamplingConfig{Enabled: true, Initial: 100, Thereafter: 10, Window: time.Second})
+	async := mustAsync(t, sampled, AsyncConfig{BufferSize: 64})
 	logger := slog.New(async)
 
 	for i := range 50 {
@@ -147,9 +147,9 @@ func TestChain_MetricsSamplingAsync(t *testing.T) {
 	require.NoError(t, err)
 	mm := &mockMetrics{}
 
-	sampled := WithSampling(stdout, SamplingConfig{Enabled: true, Initial: 100, Thereafter: 1, Window: time.Second})
-	async := WithAsync(sampled, AsyncConfig{BufferSize: 64})
-	metrics := WithMetrics(async, mm, "chain-test")
+	sampled := mustSampling(t, stdout, SamplingConfig{Enabled: true, Initial: 100, Thereafter: 1, Window: time.Second})
+	async := mustAsync(t, sampled, AsyncConfig{BufferSize: 64})
+	metrics := mustMetrics(t, async, mm, "chain-test")
 
 	logger := slog.New(metrics)
 	for i := range 5 {
@@ -202,8 +202,8 @@ func TestChain_ReverseOrderAsyncSampling(t *testing.T) {
 	stdout, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
 
-	async := WithAsync(stdout, AsyncConfig{BufferSize: 64})
-	sampled := WithSampling(async, SamplingConfig{Enabled: true, Initial: 3, Thereafter: 100, Window: time.Second})
+	async := mustAsync(t, stdout, AsyncConfig{BufferSize: 64})
+	sampled := mustSampling(t, async, SamplingConfig{Enabled: true, Initial: 3, Thereafter: 100, Window: time.Second})
 
 	logger := slog.New(sampled)
 	for i := range 10 {
@@ -224,8 +224,8 @@ func TestChain_AuditLevelNotDropped(t *testing.T) {
 	stdout, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelDebug})
 	require.NoError(t, err)
 
-	sampled := WithSampling(stdout, SamplingConfig{Enabled: true, Initial: 3, Thereafter: 1000, Window: time.Second})
-	async := WithAsync(sampled, AsyncConfig{BufferSize: 64})
+	sampled := mustSampling(t, stdout, SamplingConfig{Enabled: true, Initial: 3, Thereafter: 1000, Window: time.Second})
+	async := mustAsync(t, sampled, AsyncConfig{BufferSize: 64})
 
 	logger := slog.New(async)
 
@@ -268,8 +268,8 @@ func TestChain_CloseAllPropagation(t *testing.T) {
 	fileH, err := NewFileHandler(filerotate.Config{Path: filepath.Join(dir, "test.log"), MaxSizeMB: 10}, FileConfig{})
 	require.NoError(t, err)
 
-	sampled := WithSampling(fileH, SamplingConfig{Enabled: true, Initial: 100, Thereafter: 1, Window: time.Second})
-	async := WithAsync(sampled, AsyncConfig{BufferSize: 64})
+	sampled := mustSampling(t, fileH, SamplingConfig{Enabled: true, Initial: 100, Thereafter: 1, Window: time.Second})
+	async := mustAsync(t, sampled, AsyncConfig{BufferSize: 64})
 
 	logger := slog.New(async)
 	logger.Info("before close")
@@ -291,7 +291,7 @@ func TestChain_AuditBypassesAsyncBuffer(t *testing.T) {
 	require.NoError(t, err)
 
 	// Tiny buffer to increase chance of drops for normal records
-	async := WithAsync(stdout, AsyncConfig{BufferSize: 1})
+	async := mustAsync(t, stdout, AsyncConfig{BufferSize: 1})
 
 	logger := slog.New(async)
 
@@ -336,15 +336,15 @@ func (*mockSelfBuffered) Handle(_ context.Context, _ slog.Record) error  { retur
 func (h *mockSelfBuffered) WithAttrs(attrs []slog.Attr) slog.Handler     { return h }
 func (h *mockSelfBuffered) WithGroup(name string) slog.Handler           { return h }
 
-// TestChain_AsyncWrappingSelfBufferedRejected verifies WithAsync rejects any
-// handler implementing SelfBufferedHandler.
+// TestChain_AsyncWrappingSelfBufferedRejected verifies the double-buffering
+// guard rejects any handler implementing SelfBufferedHandler（0.1.0-40：
+// With* 静默降级退役后，拒绝走 NewAsyncHandler 的 *ConfigError）。
 func TestChain_AsyncWrappingSelfBufferedRejected(t *testing.T) {
 	inner := &mockSelfBuffered{}
-	result := WithAsync(inner, AsyncConfig{BufferSize: 64})
-
-	_, isAsync := result.(*AsyncHandler)
-	require.False(t, isAsync, "WithAsync should not wrap SelfBufferedHandler")
-	require.Same(t, inner, result, "should return the original handler")
+	_, err := NewAsyncHandler(inner, AsyncConfig{BufferSize: 64})
+	require.Error(t, err, "double-buffering must be rejected")
+	var ce *ConfigError
+	require.ErrorAs(t, err, &ce)
 }
 
 // TestChain_CloseAllThroughDecorators verifies CloseAll properly closes

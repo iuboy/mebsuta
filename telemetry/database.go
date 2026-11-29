@@ -45,17 +45,20 @@ type DatabaseConfig struct {
 	db *gorm.DB
 }
 
-// validate 校验数据库后端字段并填充默认表名。
-func (c *DatabaseConfig) validate() error {
+// validate 校验数据库后端字段并返回填充默认表名后的副本。值接收者 +
+// 返回副本（0.1.0-40）：此前的指针接收者直接改写调用方的结构体（补
+// 默认表名），与 Config.Validate "不修改调用方" 的注释相矛盾。
+// 注入会话（测试）的默认表名填充对调用方副本无副作用。
+func (c DatabaseConfig) validate() (DatabaseConfig, error) {
 	if c.Driver == "" {
-		return &mebsuta.ConfigError{Field: "Database.Driver", Msg: "必填"}
+		return DatabaseConfig{}, &mebsuta.ConfigError{Field: "Database.Driver", Msg: "必填"}
 	}
 	if c.Driver != "postgres" && c.Driver != "opengauss" {
-		return &mebsuta.ConfigError{Field: "Database.Driver", Msg: fmt.Sprintf("%q 不受支持（支持 postgres / opengauss）", c.Driver)}
+		return DatabaseConfig{}, &mebsuta.ConfigError{Field: "Database.Driver", Msg: fmt.Sprintf("%q 不受支持（支持 postgres / opengauss）", c.Driver)}
 	}
 	// 注入会话（测试）自带连接；DSN 仅在 telemetry 自行拨号时必填。
 	if c.db == nil && c.DSN == "" {
-		return &mebsuta.ConfigError{Field: "Database.DSN", Msg: "必填"}
+		return DatabaseConfig{}, &mebsuta.ConfigError{Field: "Database.DSN", Msg: "必填"}
 	}
 	if c.TracesTable == "" {
 		c.TracesTable = database.DefaultTracesTable
@@ -63,7 +66,7 @@ func (c *DatabaseConfig) validate() error {
 	if c.MetricsTable == "" {
 		c.MetricsTable = database.DefaultMetricsTable
 	}
-	return nil
+	return c, nil
 }
 
 // openDatabase 解析会话：优先用注入的测试会话，否则由 Telemetry 自行

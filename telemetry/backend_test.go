@@ -84,12 +84,14 @@ func TestStart_DatabaseConfigValidation(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "DSN")
 
-	// 已填充默认值：表名。
+	// 已填充默认值：表名。0.1.0-40 起 Validate 返回规范化副本、不改
+	// 调用方——断言落在返回值上，调用方的 DatabaseConfig 原样保留。
 	cfg := Config{ServiceName: "s", Database: &DatabaseConfig{Driver: "postgres", DSN: "host=localhost"}}
-	_, err = cfg.Validate()
+	validated, err := cfg.Validate()
 	require.NoError(t, err)
-	require.Equal(t, "mebsuta_traces", cfg.Database.TracesTable)
-	require.Equal(t, "mebsuta_metrics", cfg.Database.MetricsTable)
+	require.Equal(t, "mebsuta_traces", validated.Database.TracesTable)
+	require.Equal(t, "mebsuta_metrics", validated.Database.MetricsTable)
+	require.Equal(t, "", cfg.Database.TracesTable, "Validate must not mutate the caller's DatabaseConfig")
 
 	// 两个后端都未设置时，no-op 模式保持不变。
 	noop, err := Start(context.Background(), Config{})

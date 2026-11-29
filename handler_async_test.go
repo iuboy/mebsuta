@@ -21,7 +21,7 @@ func TestAsyncHandler_Basic(t *testing.T) {
 	var buf bytes.Buffer
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
-	h := WithAsync(inner, AsyncConfig{BufferSize: 64})
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 64})
 	logger := slog.New(h)
 
 	logger.Info("hello", "key", "value")
@@ -36,7 +36,7 @@ func TestAsyncHandler_Basic(t *testing.T) {
 
 func TestAsyncHandler_DropOnFull(t *testing.T) {
 	inner := &countHandler{}
-	h := WithAsync(inner, AsyncConfig{BufferSize: 1}) // 极小缓冲
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 1}) // 极小缓冲
 	logger := slog.New(h)
 
 	for range 1000 {
@@ -55,7 +55,7 @@ func TestAsyncHandler_Close(t *testing.T) {
 	var buf bytes.Buffer
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
-	h := WithAsync(inner, AsyncConfig{BufferSize: 64})
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 64})
 	logger := slog.New(h)
 
 	logger.Info("before close")
@@ -70,15 +70,19 @@ func TestAsyncHandler_Close(t *testing.T) {
 }
 
 func TestAsyncHandler_NilHandler(t *testing.T) {
-	h := WithAsync(nil, AsyncConfig{})
-	require.Nil(t, h, "expected nil for nil handler")
+	// 0.1.0-40：With* 兼容包装删除后，nil inner 的错误路径直接落在
+	// NewAsyncHandler 上——fail-fast 返回 *ConfigError。
+	_, err := NewAsyncHandler(nil, AsyncConfig{})
+	require.Error(t, err)
+	var ce *ConfigError
+	require.ErrorAs(t, err, &ce)
 }
 
 func TestAsyncHandler_WithAttrs(t *testing.T) {
 	var buf bytes.Buffer
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
-	h := WithAsync(inner, AsyncConfig{BufferSize: 64})
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 64})
 	child := h.WithAttrs([]slog.Attr{slog.String("preset", "value")})
 	logger := slog.New(child)
 
@@ -95,7 +99,7 @@ func TestAsyncHandler_WithGroup(t *testing.T) {
 	var buf bytes.Buffer
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
-	h := WithAsync(inner, AsyncConfig{BufferSize: 64})
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 64})
 	child := h.WithGroup("request")
 	logger := slog.New(child)
 
@@ -112,7 +116,7 @@ func TestAsyncHandler_WithGroup(t *testing.T) {
 func TestAsyncHandler_Concurrent(t *testing.T) {
 	var count atomic.Int64
 	inner := &concurrentHandler{count: &count}
-	h := WithAsync(inner, AsyncConfig{BufferSize: 256})
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 256})
 	logger := slog.New(h)
 
 	var wg sync.WaitGroup
@@ -155,7 +159,7 @@ func TestAsyncDropped_NonAsync(t *testing.T) {
 func TestAsyncHandler_AuditNotDropped(t *testing.T) {
 	// SPEC P0: Error and Audit records must not be dropped by buffer full.
 	inner := &countHandler{}
-	h := WithAsync(inner, AsyncConfig{BufferSize: 1}) // tiny buffer
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 1}) // tiny buffer
 
 	// Fill the buffer with normal records
 	require.NoError(t, h.Handle(context.Background(), slog.NewRecord(time.Now(), slog.LevelInfo, "fill", 0)), "Handle fill")
@@ -174,7 +178,7 @@ func TestAsyncHandler_AuditNotDropped(t *testing.T) {
 
 func TestAsyncHandler_AuditLevelNotDropped(t *testing.T) {
 	inner := &countHandler{}
-	h := WithAsync(inner, AsyncConfig{BufferSize: 1})
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 1})
 
 	require.NoError(t, h.Handle(context.Background(), slog.NewRecord(time.Now(), slog.LevelInfo, "fill", 0)), "Handle fill")
 
@@ -208,7 +212,7 @@ func TestWithMetrics_Basic(t *testing.T) {
 	var buf bytes.Buffer
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
-	h := WithMetrics(inner, m, "stdout")
+	h := mustMetrics(t, inner, m, "stdout")
 	logger := slog.New(h)
 
 	logger.Info("test")
@@ -218,16 +222,17 @@ func TestWithMetrics_Basic(t *testing.T) {
 
 func TestWithMetrics_NilInputs(t *testing.T) {
 	m := &testMetrics{}
-	// nil handler
-	h := WithMetrics(nil, m, "test")
-	require.Nil(t, h, "expected nil for nil handler")
+	// 0.1.0-40：With* 兼容包装删除后，nil 参数的错误路径直接落在
+	// NewMetricsHandler 上——fail-fast 返回 *ConfigError，不再有
+	// "返回 nil / 原样返回 inner" 的静默降级。
+	_, err := NewMetricsHandler(nil, m, "test")
+	require.Error(t, err)
 
 	var buf bytes.Buffer
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
-	// nil metrics
-	h = WithMetrics(inner, nil, "test")
-	require.Equal(t, inner, h, "expected original handler for nil metrics")
+	_, err = NewMetricsHandler(inner, nil, "test")
+	require.Error(t, err)
 }
 
 func TestWithMetrics_WithAttrs(t *testing.T) {
@@ -235,7 +240,7 @@ func TestWithMetrics_WithAttrs(t *testing.T) {
 	var buf bytes.Buffer
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
-	h := WithMetrics(inner, m, "stdout")
+	h := mustMetrics(t, inner, m, "stdout")
 	child := h.WithAttrs([]slog.Attr{slog.String("k", "v")})
 	logger := slog.New(child)
 
@@ -255,7 +260,7 @@ func TestWithContextExtractor_Basic(t *testing.T) {
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
 
-	h := WithContextExtractor(inner, func(ctx context.Context) []slog.Attr {
+	h := mustExtractor(t, inner, func(ctx context.Context) []slog.Attr {
 		if reqID, ok := ctx.Value(ctxKey("request_id")).(string); ok {
 			return []slog.Attr{slog.String("request_id", reqID)}
 		}
@@ -274,18 +279,14 @@ func TestWithContextExtractor_NilInputs(t *testing.T) {
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
 
-	// nil handler → returns a safe no-op discard handler instead of nil
-	h := WithContextExtractor(nil, func(ctx context.Context) []slog.Attr { return nil })
-	require.NotNil(t, h, "expected non-nil discard handler for nil handler")
-	// Verify the discard handler is actually safe to use
-	require.False(t, h.Enabled(context.Background(), slog.LevelInfo), "discard handler should not be enabled for any level")
-
-	// nil extractor → pass-through: the inner chain must survive (a discard
-	// handler silently ate every log, audit records included)
-	h = WithContextExtractor(inner, nil)
-	require.Equal(t, slog.Handler(inner), h, "nil extractor should return inner unchanged, got %T", h)
-	require.NoError(t, h.Handle(context.Background(), slog.NewRecord(time.Now(), slog.LevelInfo, "test", 0)))
-	require.NotEmpty(t, buf, "pass-through handler must still write to inner")
+	// 0.1.0-40：With* 兼容包装删除后，nil 参数的错误路径直接落在
+	// NewContextExtractorHandler 上——fail-fast 返回 *ConfigError。
+	// 此前的降级形态（nil handler → discard handler、nil extractor →
+	// 原样返回 inner）连同 discardHandler 一并退役。
+	_, err2 := NewContextExtractorHandler(nil, func(ctx context.Context) []slog.Attr { return nil })
+	require.Error(t, err2)
+	_, err2 = NewContextExtractorHandler(inner, nil)
+	require.Error(t, err2)
 }
 
 func TestWithContextExtractor_NoContextValue(t *testing.T) {
@@ -293,7 +294,7 @@ func TestWithContextExtractor_NoContextValue(t *testing.T) {
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
 
-	h := WithContextExtractor(inner, func(ctx context.Context) []slog.Attr {
+	h := mustExtractor(t, inner, func(ctx context.Context) []slog.Attr {
 		return nil // 没有提取到任何字段
 	})
 
@@ -308,7 +309,7 @@ func TestWithContextExtractor_WithAttrs(t *testing.T) {
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
 
-	h := WithContextExtractor(inner, func(ctx context.Context) []slog.Attr {
+	h := mustExtractor(t, inner, func(ctx context.Context) []slog.Attr {
 		return []slog.Attr{slog.String("ctx_field", "ctx_value")}
 	})
 	child := h.WithAttrs([]slog.Attr{slog.String("preset", "p")})
@@ -394,8 +395,8 @@ func TestDecoratorChain_Stdout_Sampling_Metrics(t *testing.T) {
 	require.NoError(t, err)
 
 	// Stdout -> Sampling -> Metrics
-	h := WithMetrics(
-		WithSampling(inner, SamplingConfig{Enabled: true, Initial: 5, Thereafter: 10, Window: time.Second}),
+	h := mustMetrics(t,
+		mustSampling(t, inner, SamplingConfig{Enabled: true, Initial: 5, Thereafter: 10, Window: time.Second}),
 		m, "stdout",
 	)
 	logger := slog.New(h)
@@ -416,7 +417,7 @@ func TestDecoratorChain_Async_Stdout(t *testing.T) {
 	var buf bytes.Buffer
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
-	h := WithAsync(inner, AsyncConfig{BufferSize: 64})
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 64})
 	logger := slog.New(h)
 
 	logger.Info("async test")
@@ -432,7 +433,7 @@ func TestDecoratorChain_Async_Stdout(t *testing.T) {
 // Verifies no panic occurs and already-written records are flushed.
 func TestAsyncHandler_CloseDuringConcurrent(t *testing.T) {
 	inner := &countHandler{}
-	h := WithAsync(inner, AsyncConfig{BufferSize: 256})
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 256})
 	logger := slog.New(h)
 
 	var wg sync.WaitGroup
@@ -519,7 +520,7 @@ func (h *errCountHandler) count() int {
 // second), not amplified 1:1 with the flood.
 func TestAsyncHandler_ProcessErrorReportRateLimited(t *testing.T) {
 	inner := &errCountHandler{}
-	h := WithAsync(inner, AsyncConfig{BufferSize: 256}).(*AsyncHandler)
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 256}).(*AsyncHandler)
 	defer func() { _ = h.Close() }()
 
 	var mu sync.Mutex
@@ -557,7 +558,7 @@ func TestAsyncHandler_ProcessErrorReportRateLimited(t *testing.T) {
 // with a 2s watchdog instead of hanging the suite.
 func TestAsyncHandler_ErrorHandlerReentrantClose(t *testing.T) {
 	inner := &gatedHandler{entered: make(chan struct{}), release: make(chan struct{})}
-	h := WithAsync(inner, AsyncConfig{BufferSize: 1, ErrorTimeout: 10 * time.Millisecond}).(*AsyncHandler)
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 1, ErrorTimeout: 10 * time.Millisecond}).(*AsyncHandler)
 
 	var closeReturned chan struct{}
 	var once sync.Once
@@ -612,7 +613,7 @@ func mustAsyncHandle(t *testing.T, h slog.Handler, level slog.Level, msg string)
 // buffered records are still being written.
 func TestAsyncHandler_SecondCloseWaitsForDrain(t *testing.T) {
 	inner := &gatedHandler{entered: make(chan struct{}), release: make(chan struct{})}
-	h := WithAsync(inner, AsyncConfig{BufferSize: 8}).(*AsyncHandler)
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 8}).(*AsyncHandler)
 
 	mustAsyncHandle(t, h, slog.LevelInfo, "slow record")
 	<-inner.entered // worker parked in inner.Handle; drain cannot complete
@@ -652,7 +653,7 @@ func TestAsyncHandler_SecondCloseWaitsForDrain(t *testing.T) {
 // path must increment the same dropped counter as the plain path.
 func TestAsyncGroupHandler_CloseDropCounted(t *testing.T) {
 	inner := &countHandler{}
-	h := WithAsync(inner, AsyncConfig{BufferSize: 8}).(*AsyncHandler)
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 8}).(*AsyncHandler)
 	gh := h.WithGroup("g").(*asyncGroupHandler)
 	require.NoError(t, h.Close(), "Close")
 
@@ -667,7 +668,7 @@ func TestAsyncGroupHandler_CloseDropCounted(t *testing.T) {
 // leading-dot group (".b") — previously "" + "." + name.
 func TestAsyncGroupHandler_WithGroupEmptyNameNoop(t *testing.T) {
 	inner := &countHandler{}
-	h := WithAsync(inner, AsyncConfig{BufferSize: 8}).(*AsyncHandler)
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 8}).(*AsyncHandler)
 
 	gh := h.WithGroup("a").(*asyncGroupHandler)
 	require.Equal(t, slog.Handler(gh), gh.WithGroup(""), `WithGroup("") must be a no-op returning the same handler`)
@@ -689,7 +690,7 @@ func TestAsyncGroupHandler_WithGroupEmptyNameOutput(t *testing.T) {
 	var buf bytes.Buffer
 	sink, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
-	h := WithAsync(sink, AsyncConfig{BufferSize: 8}).(*AsyncHandler)
+	h := mustAsync(t, sink, AsyncConfig{BufferSize: 8}).(*AsyncHandler)
 
 	joined := h.WithGroup("").WithGroup("b")
 	logger := slog.New(joined)
@@ -756,7 +757,7 @@ func (h *byteCaptureHandler) captured(key string) []byte {
 // record may outlive the log call while the caller reuses the slice.
 func TestAsyncHandler_ByteSliceAttrSnapshotted(t *testing.T) {
 	inner := &byteCaptureHandler{entered: make(chan struct{}), release: make(chan struct{})}
-	h := WithAsync(inner, AsyncConfig{BufferSize: 8}).(*AsyncHandler)
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 8}).(*AsyncHandler)
 
 	payload := []byte("SECRET")
 	r := slog.NewRecord(time.Now(), slog.LevelInfo, "with bytes", 0)
@@ -785,7 +786,7 @@ func TestAsyncHandler_InnerPanicRecovered(t *testing.T) {
 	handled := 0
 	inner := regressPanicHandler{onHandle: func() { mu.Lock(); handled++; mu.Unlock() }}
 
-	h := WithAsync(inner, AsyncConfig{BufferSize: 4}).(*AsyncHandler)
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 4}).(*AsyncHandler)
 	defer func() { _ = h.Close() }() // best-effort drain; the assertion above already checked the count
 
 	logger := slog.New(h)
@@ -836,7 +837,7 @@ func TestAsyncHandler_CloseDrainsWithLiveContext(t *testing.T) {
 		gotErrs = append(gotErrs, err)
 	}}
 
-	h := WithAsync(inner, AsyncConfig{BufferSize: 8}).(*AsyncHandler)
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 8}).(*AsyncHandler)
 	logger := slog.New(h)
 	for i := range 5 {
 		logger.Info(fmt.Sprintf("record %d", i))
@@ -868,7 +869,7 @@ func TestAsyncHandler_DropReportRateLimited(t *testing.T) {
 	block := make(chan struct{})
 	inner := blockingHandler{block: block}
 
-	h := WithAsync(inner, AsyncConfig{BufferSize: 2}).(*AsyncHandler)
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 2}).(*AsyncHandler)
 	// Unblock the worker BEFORE Close (defers run LIFO: h.Close would wait
 	// forever on a worker parked on block).
 	defer func() { close(block); _ = h.Close() }()
@@ -916,7 +917,7 @@ func TestAsyncGroupHandler_CloseDrainsWithLiveContext(t *testing.T) {
 		gotErrs = append(gotErrs, err)
 	}}
 
-	h := WithAsync(inner, AsyncConfig{BufferSize: 8}).(*AsyncHandler)
+	h := mustAsync(t, inner, AsyncConfig{BufferSize: 8}).(*AsyncHandler)
 	grouped := h.WithGroup("audit")
 	for i := 0; i < 5; i++ {
 		// Cancelled request contexts must not leak cancellation into the
@@ -945,7 +946,7 @@ type traceKey struct{}
 func TestAsyncHandler_ConcurrentCloseSendRace(t *testing.T) {
 	for range 20 {
 		inner := ctxProbeHandler2{onHandle: func(error) {}}
-		h := WithAsync(inner, AsyncConfig{BufferSize: 4}).(*AsyncHandler)
+		h := mustAsync(t, inner, AsyncConfig{BufferSize: 4}).(*AsyncHandler)
 		var wg sync.WaitGroup
 		for i := 0; i < 4; i++ {
 			wg.Add(1)
@@ -969,4 +970,35 @@ func TestAsyncHandler_ZeroValueSafeSurface(t *testing.T) {
 	require.NoError(t, h.Close())
 	require.Error(t, h.Handle(context.Background(),
 		slog.NewRecord(time.Now(), slog.LevelInfo, "x", 0)))
+}
+
+// mustAsync / mustSampling / mustMetrics / mustExtractor 是根包测试的
+// 统一构造入口：With* 兼容包装删除后（0.1.0-40），New* 的错误返回
+// 在测试里收敛为 Fatal。
+func mustAsync(t testing.TB, inner slog.Handler, cfg AsyncConfig) slog.Handler {
+	t.Helper()
+	h, err := NewAsyncHandler(inner, cfg)
+	require.NoError(t, err)
+	return h
+}
+
+func mustSampling(t testing.TB, inner slog.Handler, cfg SamplingConfig) slog.Handler {
+	t.Helper()
+	h, err := NewSamplingHandler(inner, cfg)
+	require.NoError(t, err)
+	return h
+}
+
+func mustMetrics(t testing.TB, inner slog.Handler, m HandlerMetrics, name string) slog.Handler {
+	t.Helper()
+	h, err := NewMetricsHandler(inner, m, name)
+	require.NoError(t, err)
+	return h
+}
+
+func mustExtractor(t testing.TB, inner slog.Handler, extract ContextExtractor) slog.Handler {
+	t.Helper()
+	h, err := NewContextExtractorHandler(inner, extract)
+	require.NoError(t, err)
+	return h
 }

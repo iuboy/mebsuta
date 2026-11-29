@@ -1,6 +1,7 @@
 package mbta
 
 import (
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -73,7 +74,11 @@ type Config struct {
 	// SendBatch 在批次写上线后立即返回——nil 错误
 	// 并不代表服务端接受了该批次。OnResult（加上
 	// handler 内置的丢弃计数）是唯一的拒绝可见性。
-	OnResult ResultHandler
+	//
+	// json:"-"：函数字段不可 JSON 编码——nil 命名函数类型同样被
+	// encoding/json 拒绝（UnsupportedTypeError），缺省时曾让
+	// json.Marshal(Config) 整体报错（0.1.0-40）。
+	OnResult ResultHandler `json:"-"`
 
 	// 元数据
 	Tag    string // SignalBatch 的 Tag。默认 "mebsuta"。
@@ -103,10 +108,10 @@ func (c Config) Validate() (Config, error) {
 	if c.BatchSize <= 0 {
 		c.BatchSize = defaultBatchSize
 	} else if c.BatchSize > maxBatchSize {
-		// 钳制而非报错：processQueue 会按 BatchSize 容量预分配
-		// 批次切片，误配的巨大值是一颗预先分配炸弹，
-		// 拨号时报错并无帮助。
-		c.BatchSize = maxBatchSize
+		// 0.1.0-40：钳制改为拒绝（fail-fast 统一，SPEC 契约第 6 条）。
+		// processQueue 会按 BatchSize 容量预分配批次切片，误配的巨大
+		// 值是一颗预先分配炸弹——配置现场就该报错，而非拨号后钳制。
+		return Config{}, &mebsuta.ConfigError{Field: "BatchSize", Msg: fmt.Sprintf("batch size %d exceeds maximum %d", c.BatchSize, maxBatchSize)}
 	}
 	if c.MaxRetries <= 0 {
 		c.MaxRetries = defaultMaxRetries
@@ -116,12 +121,14 @@ func (c Config) Validate() (Config, error) {
 	}
 	// 上限让 Close 的排空有界：最终刷新最多花费
 	// MaxRetries ×（SendBatch deadline + RetryDelay），无界取值
-	// 会让“有界关闭”成为空话。
+	// 会让“有界关闭”成为空话。0.1.0-40：钳制改为拒绝——CHANGELOG
+	// 0.1.0-26 声称 mbta 的超限 RetryDelay 已改为拒绝，代码仍在钳制，
+	// 本次对齐声明与实现。
 	if c.RetryDelay > MaxRetryDelay {
-		c.RetryDelay = MaxRetryDelay
+		return Config{}, &mebsuta.ConfigError{Field: "RetryDelay", Msg: fmt.Sprintf("retry delay %v exceeds maximum %v", c.RetryDelay, MaxRetryDelay)}
 	}
 	if c.MaxRetries > MaxRetriesLimit {
-		c.MaxRetries = MaxRetriesLimit
+		return Config{}, &mebsuta.ConfigError{Field: "MaxRetries", Msg: fmt.Sprintf("max retries %d exceeds maximum %d", c.MaxRetries, MaxRetriesLimit)}
 	}
 	if c.ErrorTimeout <= 0 {
 		c.ErrorTimeout = time.Second
@@ -166,6 +173,15 @@ func (c Config) String() string {
 // GoString 是 String 的 "%#v" 对应版本，同样屏蔽 Token。
 func (c Config) GoString() string {
 	return fmt.Sprintf("%#v", rawConfig(c.Sanitize()))
+}
+
+// MarshalJSON 渲染脱敏副本（0.1.0-40）：默认反射序列化会把 Token 原
+// 样放进任何结构化输出（String/GoString 的屏蔽挡不住这一条渲染路径）。
+// OnResult 经字段标签 json:"-" 排除（nil 命名函数类型同样被拒绝）。
+func (c Config) MarshalJSON() ([]byte, error) {
+	// 类型转换剥掉 MarshalJSON 方法，避免对 Sanitize() 的递归。
+	type plain Config
+	return json.Marshal(plain(c.Sanitize()))
 }
 
 func resolveHostname(static string) (string, error) {

@@ -323,14 +323,14 @@ func (h *Handler) Flush(timeout time.Duration) error {
 	}
 }
 
-// WithAttrs 实现 slog.Handler。
-
 // SetLevel 运行时热调级别（0.1.0-14）。仅当构造期 Level 传入
 // *slog.LevelVar 时生效并返回 true；固定级别返回 false（进入
 // mebsuta.SetLevel 的 skipped 诚实面）。
 func (h *Handler) SetLevel(level slog.Level) bool {
 	return h.level.Set(level)
 }
+
+// WithAttrs 实现 slog.Handler。
 func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	return &handlerkit.AttrsSub{Parent: h, Attrs: attrs}
 }
@@ -590,6 +590,14 @@ func (h *Handler) handleResult(seq uint64, level string, code uint32, correlatio
 		}
 	}
 	if h.cfg.OnResult != nil {
+		// panic 遏制（SPEC 通用契约第 3 条，0.1.0-40 补齐）：回调运行
+		// 在 mbta-go 的串行 result worker 上——没有 safeMulti 式恢复，
+		// 用户回调 panic 曾直接击杀进程。
+		defer func() {
+			if p := recover(); p != nil {
+				h.reportErr("result", fmt.Errorf("OnResult panic recovered: %v", p))
+			}
+		}()
 		h.cfg.OnResult(seq, level, code, correlation)
 	}
 }

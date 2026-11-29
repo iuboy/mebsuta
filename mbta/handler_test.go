@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"log/slog"
@@ -266,10 +267,12 @@ func TestRecordToSignal_FlattensGroupsAndSerializesStably(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestConfigValidate_BatchSizeCap(t *testing.T) {
-	cfg, err := Config{Server: "localhost:7400", AgentID: "a", BatchSize: 50000}.Validate()
-	require.NoError(t, err, "Validate() error")
-	require.Equal(t, maxBatchSize, cfg.BatchSize, "BatchSize should clamp to maxBatchSize")
-	cfg, err = Config{Server: "localhost:7400", AgentID: "a", BatchSize: 1}.Validate()
+	// 0.1.0-40：超上限从钳制改为拒绝（fail-fast 统一）。
+	_, err := Config{Server: "localhost:7400", AgentID: "a", BatchSize: 50000}.Validate()
+	require.Error(t, err, "oversized BatchSize must be rejected")
+	var cfgErr *mebsuta.ConfigError
+	require.ErrorAs(t, err, &cfgErr)
+	cfg, err := Config{Server: "localhost:7400", AgentID: "a", BatchSize: 1}.Validate()
 	require.NoError(t, err, "small BatchSize altered")
 	require.Equal(t, 1, cfg.BatchSize, "small BatchSize altered")
 }
@@ -852,4 +855,32 @@ func TestSafeSend_ReportsDropOnFullBuffer(t *testing.T) {
 		"Error record dropped on full buffer returns the send error")
 	require.NotZero(t, reports.Load(), "drop report delivered via ErrorHandler")
 	require.Equal(t, int64(1), h.Dropped(), "trigger counted as dropped (fill still in retry)")
+}
+
+// TestConfig_MarshalJSONMasksToken（P1 回归，0.1.0-40）：反射序列化曾
+// 把 Token 原样放进任何结构化输出；OnResult 是函数字段，缺省时曾让
+// json.Marshal(Config) 整体报错——Config 经 slog.Any 记录时连带触发
+// "单属性失败、整条记录降级"的回退路径。
+func TestConfig_MarshalJSONMasksToken(t *testing.T) {
+	c := Config{Server: "h:7400", AgentID: "a", Token: "SECRET-TOKEN-123",
+		OnResult: func(seq uint64, level string, code uint32, correlation string) {}}
+	b, err := json.Marshal(c)
+	require.NoError(t, err, "MarshalJSON must handle the function field")
+	require.NotContains(t, string(b), "SECRET-TOKEN-123", "token must be masked")
+	require.Contains(t, string(b), `"Token":"***"`)
+	require.NotContains(t, string(b), "OnResult")
+}
+
+// TestConfigValidate_LimitsReject（0.1.0-40）：RetryDelay/MaxRetries 超限
+// 从钳制改为拒绝——CHANGELOG 0.1.0-26 声称已改为拒绝，代码仍在钳制，
+// 本次对齐声明与实现（fail-fast，SPEC 契约第 6 条）。
+func TestConfigValidate_LimitsReject(t *testing.T) {
+	_, err := Config{Server: "localhost:7400", AgentID: "a", RetryDelay: 31 * time.Second}.Validate()
+	require.Error(t, err, "oversized RetryDelay must be rejected")
+	var cfgErr *mebsuta.ConfigError
+	require.ErrorAs(t, err, &cfgErr)
+
+	_, err = Config{Server: "localhost:7400", AgentID: "a", MaxRetries: 11}.Validate()
+	require.Error(t, err, "oversized MaxRetries must be rejected")
+	require.ErrorAs(t, err, &cfgErr)
 }

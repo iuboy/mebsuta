@@ -27,23 +27,29 @@ func ExampleNewStdoutHandler_text() {
 	logger.Info("hello", "key", "value")
 }
 
-// ExampleWithAsync demonstrates asynchronous logging with buffering.
-func ExampleWithAsync() {
+// ExampleNewAsyncHandler demonstrates asynchronous logging with buffering.
+func ExampleNewAsyncHandler() {
 	stdout, _ := mebsuta.NewStdoutHandler(mebsuta.StdoutConfig{Level: slog.LevelInfo})
-	async := mebsuta.WithAsync(stdout, mebsuta.AsyncConfig{
+	async, err := mebsuta.NewAsyncHandler(stdout, mebsuta.AsyncConfig{
 		BufferSize: 100,
 	})
+	if err != nil {
+		return
+	}
 
 	logger := slog.New(async)
 	logger.Info("async message")
 	defer func() { _ = mebsuta.CloseAll(async) }()
 }
 
-// ExampleWithSampling demonstrates log sampling to reduce volume.
-func ExampleWithSampling() {
+// ExampleNewSamplingHandler demonstrates log sampling to reduce volume.
+func ExampleNewSamplingHandler() {
 	stdout, _ := mebsuta.NewStdoutHandler(mebsuta.StdoutConfig{Level: slog.LevelInfo})
 	cfg := mebsuta.SamplingConfig{Enabled: true, Initial: 5, Thereafter: 2, Window: time.Second}
-	sampled := mebsuta.WithSampling(stdout, cfg)
+	sampled, err := mebsuta.NewSamplingHandler(stdout, cfg)
+	if err != nil {
+		return
+	}
 
 	logger := slog.New(sampled)
 	for i := 0; i < 7; i++ {
@@ -97,12 +103,15 @@ func ExampleNew_fileHandler() {
 	_ = mebsuta.CloseAll(fileH)
 }
 
-// ExampleWithMetrics demonstrates metrics collection for logging.
-func ExampleWithMetrics() {
+// ExampleNewMetricsHandler demonstrates metrics collection for logging.
+func ExampleNewMetricsHandler() {
 	stdout, _ := mebsuta.NewStdoutHandler(mebsuta.StdoutConfig{Level: slog.LevelInfo})
 	m := &testMetrics{}
 
-	withMetrics := mebsuta.WithMetrics(stdout, m, "myapp")
+	withMetrics, err := mebsuta.NewMetricsHandler(stdout, m, "myapp")
+	if err != nil {
+		return
+	}
 	logger := slog.New(withMetrics)
 
 	logger.Info("message")
@@ -118,27 +127,38 @@ func (m *testMetrics) IncDroppedN(handlerName string, n int64) {}
 // ExampleCloseAll demonstrates proper handler cleanup.
 func ExampleCloseAll() {
 	stdout, _ := mebsuta.NewStdoutHandler(mebsuta.StdoutConfig{Level: slog.LevelInfo})
-	async := mebsuta.WithAsync(stdout, mebsuta.AsyncConfig{
+	async, err := mebsuta.NewAsyncHandler(stdout, mebsuta.AsyncConfig{
 		BufferSize: 100,
 	})
+	if err != nil {
+		return
+	}
 
 	logger := slog.New(async)
 	logger.Info("before close")
 
-	// CloseAll flushes buffers and releases resources
+	// CloseAll flushes buffers and releases resources. Writes after
+	// Close return an error and are counted as dropped (统一契约).
 	_ = mebsuta.CloseAll(async)
-	logger.Info("after close") // safely ignored
+	logger.Info("after close")
 }
 
 // Example_withHandlerChain demonstrates a complete production handler chain.
 func Example_withHandlerChain() {
-	// Build chain: Sampling → Async → Stdout
+	// Build chain: Sampling → Async → Stdout（或直接用顶层选项
+	// mebsuta.New(UseStdout(...), UseSampling(...), UseAsync(...))）
 	stdout, _ := mebsuta.NewStdoutHandler(mebsuta.StdoutConfig{Level: slog.LevelInfo})
 	samplingCfg := mebsuta.SamplingConfig{Enabled: true, Initial: 100, Thereafter: 10, Window: time.Second}
-	sampled := mebsuta.WithSampling(stdout, samplingCfg)
-	async := mebsuta.WithAsync(sampled, mebsuta.AsyncConfig{
+	sampled, err := mebsuta.NewSamplingHandler(stdout, samplingCfg)
+	if err != nil {
+		return
+	}
+	async, err := mebsuta.NewAsyncHandler(sampled, mebsuta.AsyncConfig{
 		BufferSize: 1000,
 	})
+	if err != nil {
+		return
+	}
 
 	logger := slog.New(async)
 	defer func() { _ = mebsuta.CloseAll(async) }()
@@ -146,12 +166,15 @@ func Example_withHandlerChain() {
 	logger.Info("production message")
 }
 
-// ExampleAsyncDropped demonstrates checking for dropped log records.
+// ExampleDropped demonstrates checking for dropped log records.
 func ExampleDropped() {
 	stdout, _ := mebsuta.NewStdoutHandler(mebsuta.StdoutConfig{Level: slog.LevelInfo})
-	async := mebsuta.WithAsync(stdout, mebsuta.AsyncConfig{
+	async, err := mebsuta.NewAsyncHandler(stdout, mebsuta.AsyncConfig{
 		BufferSize: 5, // small buffer
 	})
+	if err != nil {
+		return
+	}
 
 	logger := slog.New(async)
 	for i := 0; i < 100; i++ {

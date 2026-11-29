@@ -73,7 +73,7 @@ func closeSampling(t *testing.T, h slog.Handler) {
 
 func TestWithSampling_Disabled(t *testing.T) {
 	inner := &countHandler{}
-	h := WithSampling(inner, SamplingConfig{Enabled: false})
+	h := mustSampling(t, inner, SamplingConfig{Enabled: false})
 	logger := slog.New(h)
 
 	for range 100 {
@@ -84,13 +84,15 @@ func TestWithSampling_Disabled(t *testing.T) {
 }
 
 func TestWithSampling_NilHandler(t *testing.T) {
-	h := WithSampling(nil, SamplingConfig{Enabled: true, Initial: 100, Thereafter: 10, Window: time.Second})
-	require.Nil(t, h, "expected nil handler to return nil")
+	// 0.1.0-40：With* 兼容包装删除后，nil inner 直接以 *ConfigError
+	// 拒绝，不再原样返回。
+	_, err := NewSamplingHandler(nil, SamplingConfig{Enabled: true, Initial: 100, Thereafter: 10, Window: time.Second})
+	require.Error(t, err)
 }
 
 func TestWithSampling_BasicSampling(t *testing.T) {
 	inner := &countHandler{}
-	h := WithSampling(inner, SamplingConfig{Enabled: true, Initial: 5, Thereafter: 2, Window: time.Second})
+	h := mustSampling(t, inner, SamplingConfig{Enabled: true, Initial: 5, Thereafter: 2, Window: time.Second})
 	defer closeSampling(t, h)
 	logger := slog.New(h)
 
@@ -106,7 +108,7 @@ func TestWithSampling_BasicSampling(t *testing.T) {
 
 func TestWithSampling_ErrorAlwaysRecorded(t *testing.T) {
 	inner := &countHandler{}
-	h := WithSampling(inner, SamplingConfig{Enabled: true, Initial: 1, Thereafter: 100, Window: time.Second})
+	h := mustSampling(t, inner, SamplingConfig{Enabled: true, Initial: 1, Thereafter: 100, Window: time.Second})
 	defer closeSampling(t, h)
 	logger := slog.New(h)
 
@@ -119,7 +121,7 @@ func TestWithSampling_ErrorAlwaysRecorded(t *testing.T) {
 
 func TestWithSampling_WarnSampled(t *testing.T) {
 	inner := &countHandler{}
-	h := WithSampling(inner, SamplingConfig{Enabled: true, Initial: 1, Thereafter: 100, Window: time.Second})
+	h := mustSampling(t, inner, SamplingConfig{Enabled: true, Initial: 1, Thereafter: 100, Window: time.Second})
 	defer closeSampling(t, h)
 	logger := slog.New(h)
 
@@ -132,7 +134,7 @@ func TestWithSampling_WarnSampled(t *testing.T) {
 
 func TestWithSampling_WindowReset(t *testing.T) {
 	inner := &countHandler{}
-	h := WithSampling(inner, SamplingConfig{Enabled: true, Initial: 5, Thereafter: 10, Window: 100 * time.Millisecond})
+	h := mustSampling(t, inner, SamplingConfig{Enabled: true, Initial: 5, Thereafter: 10, Window: 100 * time.Millisecond})
 	defer closeSampling(t, h)
 	logger := slog.New(h)
 
@@ -155,7 +157,7 @@ func TestWithSampling_WindowReset(t *testing.T) {
 
 func TestWithSampling_Concurrent(t *testing.T) {
 	inner := &countHandler{}
-	h := WithSampling(inner, SamplingConfig{Enabled: true, Initial: 100, Thereafter: 10, Window: time.Second})
+	h := mustSampling(t, inner, SamplingConfig{Enabled: true, Initial: 100, Thereafter: 10, Window: time.Second})
 	defer closeSampling(t, h)
 	logger := slog.New(h)
 
@@ -185,7 +187,7 @@ func TestWithSampling_Concurrent(t *testing.T) {
 
 func TestWithSampling_WithAttrs(t *testing.T) {
 	inner := &countHandler{}
-	h := WithSampling(inner, SamplingConfig{Enabled: true, Initial: 3, Thereafter: 10, Window: time.Second})
+	h := mustSampling(t, inner, SamplingConfig{Enabled: true, Initial: 3, Thereafter: 10, Window: time.Second})
 	defer closeSampling(t, h)
 
 	child := h.WithAttrs([]slog.Attr{slog.String("component", "test")})
@@ -200,7 +202,7 @@ func TestWithSampling_WithAttrs(t *testing.T) {
 
 func TestWithSampling_WithGroup(t *testing.T) {
 	inner := &countHandler{}
-	h := WithSampling(inner, SamplingConfig{Enabled: true, Initial: 3, Thereafter: 10, Window: time.Second})
+	h := mustSampling(t, inner, SamplingConfig{Enabled: true, Initial: 3, Thereafter: 10, Window: time.Second})
 	defer closeSampling(t, h)
 
 	child := h.WithGroup("request")
@@ -214,7 +216,7 @@ func TestWithSampling_WithGroup(t *testing.T) {
 }
 
 func TestWithSampling_Enabled(t *testing.T) {
-	h := WithSampling(&countHandler{}, SamplingConfig{Enabled: true, Initial: 1, Thereafter: 100, Window: time.Second})
+	h := mustSampling(t, &countHandler{}, SamplingConfig{Enabled: true, Initial: 1, Thereafter: 100, Window: time.Second})
 	defer closeSampling(t, h)
 
 	require.True(t, h.Enabled(context.Background(), slog.LevelError), "Error should always be enabled")
@@ -241,7 +243,7 @@ func (h *levelFilterHandler) WithGroup(string) slog.Handler             { return
 // plain Error records through the Enabled shortcut, and a dynamic LevelVar
 // tightened at runtime must keep gating Error traffic.
 func TestWithSampling_EnabledDelegatesToInner(t *testing.T) {
-	auditOnly := WithSampling(
+	auditOnly := mustSampling(t,
 		&levelFilterHandler{lv: LevelAudit},
 		SamplingConfig{Enabled: true, Initial: 1, Thereafter: 100, Window: time.Second},
 	)
@@ -251,7 +253,7 @@ func TestWithSampling_EnabledDelegatesToInner(t *testing.T) {
 
 	lv := new(slog.LevelVar)
 	lv.Set(slog.LevelWarn)
-	dynamic := WithSampling(
+	dynamic := mustSampling(t,
 		&levelFilterHandler{lv: lv},
 		SamplingConfig{Enabled: true, Initial: 1, Thereafter: 100, Window: time.Second},
 	)
@@ -264,7 +266,7 @@ func TestWithSampling_EnabledDelegatesToInner(t *testing.T) {
 
 func TestWithSampling_Close(t *testing.T) {
 	inner := &countHandler{}
-	h := WithSampling(inner, SamplingConfig{Enabled: true, Initial: 10, Thereafter: 5, Window: 100 * time.Millisecond})
+	h := mustSampling(t, inner, SamplingConfig{Enabled: true, Initial: 10, Thereafter: 5, Window: 100 * time.Millisecond})
 
 	if sh, ok := h.(interface{ Close() error }); ok {
 		// 第一次关闭
@@ -277,7 +279,7 @@ func TestWithSampling_Close(t *testing.T) {
 func TestWithSampling_Defaults(t *testing.T) {
 	inner := &countHandler{}
 	// 零值配置应使用默认值
-	h := WithSampling(inner, SamplingConfig{Enabled: true, Initial: 100, Thereafter: 10, Window: time.Second})
+	h := mustSampling(t, inner, SamplingConfig{Enabled: true, Initial: 100, Thereafter: 10, Window: time.Second})
 	defer closeSampling(t, h)
 	logger := slog.New(h)
 
@@ -322,7 +324,7 @@ func TestStdoutHandler_WithSampling(t *testing.T) {
 	h, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
 
-	sampled := WithSampling(h, SamplingConfig{Enabled: true, Initial: 5, Thereafter: 10, Window: time.Second})
+	sampled := mustSampling(t, h, SamplingConfig{Enabled: true, Initial: 5, Thereafter: 10, Window: time.Second})
 	defer closeSampling(t, sampled)
 
 	logger := slog.New(sampled)
@@ -338,7 +340,7 @@ func TestStdoutHandler_WithSampling(t *testing.T) {
 // SPEC: "Audit records must not be dropped regardless of sampling state."
 func TestWithSampling_AuditAlwaysRecorded(t *testing.T) {
 	inner := &countHandler{}
-	h := WithSampling(inner, SamplingConfig{Enabled: true, Initial: 1, Thereafter: 100, Window: time.Second})
+	h := mustSampling(t, inner, SamplingConfig{Enabled: true, Initial: 1, Thereafter: 100, Window: time.Second})
 	defer closeSampling(t, h)
 	logger := slog.New(h)
 

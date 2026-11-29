@@ -52,6 +52,12 @@ type Writer struct {
 	// 读取)经它收敛——任何中间组件或最终组件为符号链接的访问都被
 	// 内核拒绝,取代手写的 O_NOFOLLOW 常量与打开后 inode 比较。
 	root *os.Root
+	// rotateFailAt 是最近一次轮转失败的时刻(w.mu 保护):冷却窗内的
+	// Write 跳过轮转重试。持续失败的轮转(目录不可写、磁盘满)曾让每次
+	// Write 都重付 sync+close+rename+open 并 1:1 触发 OnError(实测
+	// ~4.3ms/条,文件突破 MaxSizeMB 后不再受控);冷却窗是 1s,期间写路径
+	// 退化为继续写当前文件——有界降级,窗口过后每次 Write 至多重试一次。
+	rotateFailAt time.Time
 	// writeFailed 统计写入失败次数（B1）：同步链路上 slog 会丢弃
 	// Handle 的返回错误，磁盘满/IO 错误必须在此可见。FileHandler
 	// 经 Dropped() 转发，MetricsHandler 的丢弃探针得以覆盖。
@@ -70,6 +76,11 @@ type errorFunc struct {
 // maxRotateCompressors 是轮转备份并发 gzip 压缩的上限——
 // 与 compressResidual 的 maxConcurrent=4 保持一致。
 const maxRotateCompressors = 4
+
+// rotateFailCooldown 是轮转失败后的重试冷却窗。0.1 秒以下的值没有意义
+// (退化为无冷却);上限即本常量,不暴露配置面——持续失败的正确处置是
+// 运维介入,不是调参。
+const rotateFailCooldown = time.Second
 
 // New 根据给定配置创建轮转文件 writer。
 func New(cfg Config) (*Writer, error) {
@@ -145,7 +156,7 @@ func (w *Writer) Write(p []byte) (int, error) {
 	// 导致 w.file == nil。重新检查以避免空指针 panic。
 	if w.file == nil {
 		w.mu.Unlock()
-		w.reportRotateErrors()
+		w.dispatchRotateErrors()
 		return 0, os.ErrClosed
 	}
 
@@ -173,9 +184,13 @@ func (w *Writer) Write(p []byte) (int, error) {
 	isClosed := w.closed.Load()
 	w.mu.Unlock()
 
-	// M4：在锁外上报轮转错误，防止用户的
-	// onError 回调重入 Writer 造成死锁。
-	w.reportRotateErrors()
+	// M4/0.1.0-40：在锁外、且在独立 goroutine 中上报轮转错误。同步路径
+	// 曾在调用方仍持有上层锁（如 contractJSONHandler 的编码互斥锁）时
+	// 运行用户 OnError 回调——回调若经同一 logger 记录错误，会再次尝试
+	// 取上层锁，触发不可恢复的 fatal deadlock（模拟磁盘满已复现，退出码
+	// 2）。异步派发后回调运行时上层锁已释放，重入安全；错误派发频率受
+	// writeGate/轮转冷却约束（每秒至多一批），goroutine 为短生命周期。
+	w.dispatchRotateErrors()
 
 	// 若写后轮转失败并关闭了 writer，写入本身
 	// 仍算成功——返回写入字节数，让下一次 Write 返回 ErrClosed。
@@ -276,6 +291,14 @@ func (w *Writer) rotateLocked() {
 	if !w.needsRotation() {
 		return
 	}
+	// 轮转失败冷却：冷却窗内的轮转请求直接跳过（写路径继续用当前
+	// 文件），窗口过后每次 Write 至多重试一次。没有冷却时，持续失败的
+	// 轮转（目录不可写、磁盘满、句柄被外部占用）让每次 Write 都重付
+	// sync+close+rename+open 的全额代价并触发两轮 OnError（0.1.0-40，
+	// 实测 ~4.3ms/条，且文件突破 MaxSizeMB 后不再受控）。
+	if !w.rotateFailAt.IsZero() && time.Since(w.rotateFailAt) < rotateFailCooldown {
+		return
+	}
 
 	// M5：关闭前尽力 fsync，让页缓存数据在轮转后
 	// 紧接着的崩溃中也能幸存。Sync 错误并非致命（可能是管道或
@@ -293,6 +316,7 @@ func (w *Writer) rotateLocked() {
 	if err := w.root.Rename(filepath.Base(w.cfg.Path), backup); err != nil {
 		errs = append(errs, &Error{Op: "rotate", Err: fmt.Errorf("rename for rotation: %w", err)})
 		w.addRotateErrors(errs...)
+		w.rotateFailAt = time.Now()
 		w.recoverOpen(w.cfg.Path)
 		return
 	}
@@ -304,6 +328,7 @@ func (w *Writer) rotateLocked() {
 			errs = append(errs, &Error{Op: "rotate", Err: fmt.Errorf("rename backup back failed: %w", renameBackErr)})
 		}
 		w.addRotateErrors(errs...)
+		w.rotateFailAt = time.Now()
 		w.recoverOpen(w.cfg.Path)
 		return
 	}
@@ -345,19 +370,44 @@ func (w *Writer) rotateLocked() {
 	w.addRotateErrors(errs...)
 }
 
-// reportRotateErrors 清空待处理的轮转错误并经 onError 上报。
-// 调用方不得持有 w.mu——这正是 M4 死锁修复。待处理切片
-// 由 errMu 保护，多个并发 Write 调用方都能安全清空。
+// reportRotateErrors 清空待处理的轮转错误并同步经 onError 上报。
+// 调用方不得持有 w.mu——这正是 M4 死锁修复。仅 Close 使用同步形态
+// （调用 Close 的 goroutine 不持有上层 handler 锁）；Write 路径一律走
+// dispatchRotateErrors（0.1.0-40）。待处理切片由 errMu 保护，多个并发
+// Write 调用方都能安全清空。
 func (w *Writer) reportRotateErrors() {
-	w.errMu.Lock()
-	errs := w.pendingRotateErrors
-	w.pendingRotateErrors = nil
-	w.errMu.Unlock()
-
+	errs := w.takeRotateErrors()
 	onError := w.loadOnError()
 	for _, e := range errs {
 		reportError(onError, e)
 	}
+}
+
+// dispatchRotateErrors 在独立 goroutine 中上报待处理的轮转错误。
+// Write 路径专用：回调运行时调用方的上层锁（编码互斥锁等）已释放，
+// 用户回调经同一 logger 重入不会自锁（0.1.0-40，P0 死锁修复）。
+// goroutine 归属：Write 启动，生命周期 = 本批回调返回；投递频率受
+// writeGate（写失败每秒一条）与轮转失败冷却（每秒一批）约束。
+func (w *Writer) dispatchRotateErrors() {
+	errs := w.takeRotateErrors()
+	if len(errs) == 0 {
+		return
+	}
+	go func() {
+		onError := w.loadOnError()
+		for _, e := range errs {
+			reportError(onError, e)
+		}
+	}()
+}
+
+// takeRotateErrors 原子取走并清空待处理切片。
+func (w *Writer) takeRotateErrors() []error {
+	w.errMu.Lock()
+	errs := w.pendingRotateErrors
+	w.pendingRotateErrors = nil
+	w.errMu.Unlock()
+	return errs
 }
 
 // addRotateErrors 在 errMu 之下向待处理切片追加错误。持有
@@ -384,6 +434,8 @@ func (w *Writer) recoverOpen(path string) {
 		w.closed.Store(true)
 		return
 	}
+	// 重开成功也是一次失败的轮转：进入冷却窗，下一次 Write 才重试。
+	w.rotateFailAt = time.Now()
 	w.file = f
 	w.size.Store(fi.Size())
 	w.rotatedAt = time.Now()

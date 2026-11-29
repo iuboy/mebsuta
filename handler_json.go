@@ -67,6 +67,31 @@ type contractJSONHandler struct {
 	// 裁剪保留其余属性，编码后仍超限则 attributes 替换为 _truncated
 	// 标记、消息截断（与 database.applyRecordLimit 同一语义）。
 	maxBytes int
+	// source 控制是否输出 "source"（调用点 file:line func）。默认
+	// 关闭（0.1.0-40）：source 曾无条件开启且与 slog 默认行为相反，
+	// 每条记录都付出 runtime.CallersFrames + Sprintf 的代价（基准
+	// 对照：JSON 路径因此比 slog.JSONHandler 慢 ~64%）。开启时经
+	// sourceCache 按 PC 缓存。
+	source bool
+}
+
+// sourceCache 缓存 PC → source 文本。键是日志调用点的 PC：数量即
+// 调用点数（有限），不会无界增长；与 slog 官方 handler 的 source
+// 处理同一取舍。
+var sourceCache sync.Map // uintptr → string
+
+// sourceFor 把 PC 解析为 "file:line func" 文本并缓存。
+func sourceFor(pc uintptr) string {
+	if s, ok := sourceCache.Load(pc); ok {
+		return s.(string)
+	}
+	var s string
+	frames := runtime.CallersFrames([]uintptr{pc})
+	if f, ok := frames.Next(); ok && (f.File != "" || f.Function != "") {
+		s = fmt.Sprintf("%s:%d %s", filepath.Base(f.File), f.Line, f.Function)
+	}
+	sourceCache.Store(pc, s)
+	return s
 }
 
 // jsonEntry 是日志记录的 JSON 输出结构。
@@ -82,15 +107,17 @@ type jsonEntry struct {
 }
 
 // newContractJSONHandler 返回向 w 写稳定契约 JSON 的 slog.Handler。
-// loc 控制 "time" 字段的时区；nil 默认 UTC。不设大小预算——需要
-// 预算的构造路径（newInnerHandler）用 newContractJSONHandlerBudget。
+// loc 控制 "time" 字段的时区；nil 默认 UTC。不设大小预算与 source——
+// 需要预算/调用点的构造路径（newInnerHandler）用
+// newContractJSONHandlerBudget。
 func newContractJSONHandler(w io.Writer, loc *time.Location) slog.Handler {
-	return newContractJSONHandlerBudget(w, loc, 0)
+	return newContractJSONHandlerBudget(w, loc, 0, false)
 }
 
-// newContractJSONHandlerBudget 是带单条记录大小预算（C4）的构造形态。
-func newContractJSONHandlerBudget(w io.Writer, loc *time.Location, maxRecordBytes int) slog.Handler {
-	return &contractJSONHandler{w: w, mu: &sync.Mutex{}, loc: loc, maxBytes: maxRecordBytes}
+// newContractJSONHandlerBudget 是带单条记录大小预算（C4）与 source
+// 开关的构造形态。
+func newContractJSONHandlerBudget(w io.Writer, loc *time.Location, maxRecordBytes int, source bool) slog.Handler {
+	return &contractJSONHandler{w: w, mu: &sync.Mutex{}, loc: loc, maxBytes: maxRecordBytes, source: source}
 }
 
 func (h *contractJSONHandler) Enabled(context.Context, slog.Level) bool {
@@ -163,9 +190,11 @@ func (h *contractJSONHandler) Handle(_ context.Context, r slog.Record) error {
 		}
 		return true
 	})
-	if r.Level == LevelAudit {
+	if r.Level >= LevelAudit {
 		// 已认领的字段被跳过：预设值保持权威，冲突的记录值留在
-		// attributes 内。
+		// attributes 内。0.1.0-40 起信任锚是审计波段（≥ LevelAudit）：
+		// LevelAudit+1 等自定义级别此前既不提升也不渲染 AUDIT，
+		// 同一条记录在 JSON 与 OTel 两侧语义不一致。
 		if v, ok := promoteField[string](attributes, "event_type", &etClaimed); ok {
 			eventType = v
 		}
@@ -199,11 +228,8 @@ func (h *contractJSONHandler) Handle(_ context.Context, r slog.Record) error {
 	}
 
 	var source string
-	if r.PC != 0 {
-		frames := runtime.CallersFrames([]uintptr{r.PC})
-		if f, ok := frames.Next(); ok {
-			source = fmt.Sprintf("%s:%d %s", filepath.Base(f.File), f.Line, f.Function)
-		}
+	if h.source && r.PC != 0 {
+		source = sourceFor(r.PC)
 	}
 
 	entry := &jsonEntry{
@@ -223,23 +249,33 @@ func (h *contractJSONHandler) Handle(_ context.Context, r slog.Record) error {
 	if err := je.enc.Encode(entry); err != nil {
 		// NaNSafe 只净化顶层浮点；藏在嵌套 map 或结构体中的
 		// NaN/chan/func 仍会在此让编码失败。返回错误会静默丢弃整条
-		// 记录（slog.Logger 忽略 Handle 错误）——改为降级为回退记录，
-		// 让审计痕迹保留丢失内容及其原因的痕迹。
+		// 记录（slog.Logger 忽略 Handle 错误）——0.1.0-40 起先尝试
+		// 属性降级：attributes 整体替换为截断标记并携带编码失败原因，
+		// envelope（time/level/message 与已提升的审计字段）原样保留。
+		// 仅当该降级形态也不可编码时才落到最小回退记录。
 		je.buf.Reset()
-		// 回退记录携带原级别与已提升的审计契约字段(B6):AUDIT 记录
-		// 序列化失败时此前被降级为普通 ERROR 且丢掉 event_type/actor/
-		// success——合规消费方会漏掉这次审计事件。
-		if encErr := je.enc.Encode(h.fallbackEntry(r, level, eventType, actor, success, err)); encErr != nil {
-			return err // 真正不可达：所有回退值都是字符串
+		entry.Attributes = map[string]any{"_truncated": true, "_marshal_error": err.Error()}
+		if encErr := je.enc.Encode(entry); encErr != nil {
+			je.buf.Reset()
+			// 回退记录携带原级别与已提升的审计契约字段(B6):AUDIT 记录
+			// 序列化失败时此前被降级为普通 ERROR 且丢掉 event_type/actor/
+			// success——合规消费方会漏掉这次审计事件。
+			if encErr := je.enc.Encode(h.fallbackEntry(r, level, eventType, actor, success, err)); encErr != nil {
+				return err // 真正不可达：所有回退值都是字符串
+			}
 		}
 	}
 
 	// C4 全量兜底：值级预裁剪后仍超预算（多条中型属性、或不可测的
 	// 嵌套载荷）——attributes 整体替换为 _truncated 标记、消息 UTF-8
 	// 安全截断到放得下（与 database.applyRecordLimit 同一语义）。
+	// source 是可选字段且体积不可控（长函数名可达上百字节），兜底
+	// 首先丢弃它换出空间；审计契约字段（event_type/actor/success）
+	// 保留——合规字段不因预算丢失。
 	// 减半循环吸收 JSON 转义膨胀：控制字符经 \u00XX 每字节可放大 6 倍，
 	// 按原始字节长截断不能保证编码后放得下。
 	if h.maxBytes > 0 && je.buf.Len()-1 > h.maxBytes {
+		entry.Source = ""
 		entry.Attributes = map[string]any{"_truncated": true}
 		for {
 			je.buf.Reset()
@@ -309,6 +345,7 @@ func (h *contractJSONHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 		group:    h.group,
 		loc:      h.loc,
 		maxBytes: h.maxBytes,
+		source:   h.source,
 	}
 	next.attrs = append(next.attrs, h.attrs...)
 	if h.group == "" {
@@ -338,6 +375,7 @@ func (h *contractJSONHandler) WithGroup(name string) slog.Handler {
 		group:    group,
 		loc:      h.loc,
 		maxBytes: h.maxBytes,
+		source:   h.source,
 	}
 }
 

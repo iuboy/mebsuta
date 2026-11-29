@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/iuboy/mebsuta/internal/attrutil"
 	"github.com/iuboy/mebsuta/internal/handlerkit"
 	"github.com/iuboy/mebsuta/internal/textutil"
+	"github.com/jackc/pgx/v5/pgconn"
 	"go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/trace"
 	"gorm.io/gorm"
@@ -82,7 +84,11 @@ type Handler struct {
 	// signSkipped 统计因签名失败（规范编码错误或 IntegritySigner 错误）
 	// 而未签名落库的记录。每一计数都对应一行会被 VerifyRecord 以
 	// ErrUnsignedRecord 拒绝的数据，审计人员可据此对账未签名行。
-	signSkipped  atomic.Int64
+	signSkipped atomic.Int64
+	// truncated 统计因超过 Config.MaxRecordBytes 而被降级（fields 替换
+	// 为截断标记、消息截断）但仍完整落库的记录。与 Dropped() 分列：
+	// 降级可见但不计为丢失（0.1.0-40）。
+	truncated    atomic.Int64
 	flushMu      sync.Mutex
 	flushErr     error // 最后一次批次丢失错误，由 Close 呈现
 	errorHandler *handlerkit.ErrorSlot
@@ -288,11 +294,48 @@ func (h *Handler) setFlushErr(err error) {
 
 // flush 插入一个批次并重试瞬时失败。只在批次永久
 // 丢失时返回错误，Close 才能呈现数据丢失。
+//
+// 0.1.0-40：数据类错误（SQLSTATE 22 类，如 jsonb 拒收的取值）不会自愈
+// ——不再对整批空转重试，改为二分隔离：能成批救援的救援，毒丸定位到
+// 单条丢弃。此前一条坏记录曾拖垮整批且 3 次重试全部复现同一失败
+// （端到端复现，SQLSTATE 22P05）。
+// errFlushExhausted 标记重试耗尽：flush 据此把批次改写为"已丢失"并
+// 记账。关停取消等已记账路径的原生错误不经此哨兵、原样透传。
+var errFlushExhausted = errors.New("flush retries exhausted")
+
 func (h *Handler) flush(batch []dbLogEntry, retryDelay time.Duration) error {
 	if len(batch) == 0 {
 		return nil
 	}
 
+	err := h.flushWithRetry(batch, retryDelay)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, errFlushExhausted) {
+		// 重试耗尽：整批不可挽回地丢失——经 NoteDrop 计入 Dropped 并在
+		// HandlerError 上携带幅值（与关停取消路径的记账对齐），丢弃
+		// 指标才能呈现这条最大的丢失路径。
+		lost := fmt.Errorf("database: batch of %d records lost after %d failed attempts", len(batch), finalFlushRetries)
+		h.queue.NoteDrop(int64(len(batch)), &mebsuta.HandlerError{Component: "database", Operation: "batch", Err: lost, Records: len(batch)})
+		return lost
+	}
+	if isDataException(err) {
+		if len(batch) > 1 {
+			return h.isolatePoison(batch, err)
+		}
+		poison := fmt.Errorf("database: poison record dropped (data exception: %s)", sanitizeDBError(err))
+		h.queue.NoteDrop(1, &mebsuta.HandlerError{Component: "database", Operation: "batch", Err: poison, Records: 1})
+		return poison
+	}
+	// 关停取消等已在 flushWithRetry 内记账的路径：原样透传，Close 呈现。
+	return err
+}
+
+// flushWithRetry 以事务执行批次插入并对瞬时失败重试。数据类错误立即
+// 返回（内容不被目标列接受，重试必然复现）；nil 表示批次已持久化并
+// 完成事务双写的实时 relay。
+func (h *Handler) flushWithRetry(batch []dbLogEntry, retryDelay time.Duration) error {
 	// 每次尝试都在事务内执行，部分失败才不会
 	// 留下孤儿行。没有事务时，若 CreateInBatches 把批次
 	// 拆成多条 INSERT 语句且中途某条失败，重试会把
@@ -304,9 +347,7 @@ func (h *Handler) flush(batch []dbLogEntry, retryDelay time.Duration) error {
 	// 事件 ID 列，这是留给运维的 schema 决策。
 	for i := range finalFlushRetries {
 		ctx, cancel := context.WithTimeout(h.ctx, finalFlushTimeout)
-		dbErr := h.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			return tx.Table(h.table).CreateInBatches(batch, insertChunkRows).Error
-		})
+		dbErr := insertBatchFn(ctx, h, batch)
 		cancel()
 
 		if dbErr == nil {
@@ -317,6 +358,9 @@ func (h *Handler) flush(batch []dbLogEntry, retryDelay time.Duration) error {
 			return nil
 		}
 		h.errorHandler.Report(&mebsuta.HandlerError{Component: "database", Operation: "batch", Err: batchAttemptError(i+1, dbErr)})
+		if isDataException(dbErr) {
+			return dbErr
+		}
 		if i < finalFlushRetries-1 {
 			// 关停期间尊重 context 取消，避免用无条件休眠
 			// 阻塞 Close()。
@@ -340,12 +384,66 @@ func (h *Handler) flush(batch []dbLogEntry, retryDelay time.Duration) error {
 			}
 		}
 	}
-	// 重试耗尽：整批不可挽回地丢失——经 NoteDrop 计入 Dropped 并在
-	// HandlerError 上携带幅值（与上方被取消路径的记账对齐），丢弃
-	// 指标才能呈现这条最大的丢失路径。
-	err := fmt.Errorf("database: batch of %d records lost after %d failed attempts", len(batch), finalFlushRetries)
+	return fmt.Errorf("database: batch of %d records failed after %d attempts: %w", len(batch), finalFlushRetries, errFlushExhausted)
+}
+
+// isolatePoison 对数据类失败的批次做二分隔离（0.1.0-40）：半批成活即
+// 提交并 relay，含毒半批继续下分，定位到单条后按毒丸丢弃（计入
+// Dropped 并限频上报）。递归只沿数据类失败分支下探，深度 O(log n)；
+// 基础设施类失败不隔离、不重试，整段按丢弃处理——隔离路径绝不放大
+// 故障，也绝不在故障期间无限放大插入次数。
+func (h *Handler) isolatePoison(batch []dbLogEntry, cause error) error {
+	if len(batch) == 1 {
+		err := fmt.Errorf("database: poison record dropped (data exception: %s)", sanitizeDBError(cause))
+		h.queue.NoteDrop(1, &mebsuta.HandlerError{Component: "database", Operation: "batch", Err: err, Records: 1})
+		return err
+	}
+	mid := len(batch) / 2
+	errA := h.isolateHalf(batch[:mid], cause)
+	errB := h.isolateHalf(batch[mid:], cause)
+	return errors.Join(errA, errB)
+}
+
+// isolateHalf 尝试提交半批：成功即 relay 返回 nil；数据类失败继续
+// 下分；其余失败整段按丢弃处理。
+func (h *Handler) isolateHalf(batch []dbLogEntry, cause error) error {
+	ctx, cancel := context.WithTimeout(h.ctx, finalFlushTimeout)
+	dbErr := insertBatchFn(ctx, h, batch)
+	cancel()
+	if dbErr == nil {
+		h.relayBatch(h.ctx, batch)
+		return nil
+	}
+	if isDataException(dbErr) {
+		return h.isolatePoison(batch, dbErr)
+	}
+	err := fmt.Errorf("database: %d records lost during poison isolation (infra failure: %s)", len(batch), sanitizeDBError(dbErr))
 	h.queue.NoteDrop(int64(len(batch)), &mebsuta.HandlerError{Component: "database", Operation: "batch", Err: err, Records: len(batch)})
 	return err
+}
+
+// isDataException 报告 err 是否为数据类错误（SQLSTATE 22 类）：记录
+// 内容本身不被目标列接受（编码、取值范围等），重试必然复现。postgres
+// 驱动经 pgconn.PgError 的错误码识别；gaussdb-go 的错误经错误文本
+// 兜底匹配（其错误渲染同样携带 "(SQLSTATE 22xxx)"，且 DSN 凭据脱敏
+// 不触碰该片段）。
+func isDataException(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return strings.HasPrefix(pgErr.Code, "22")
+	}
+	return strings.Contains(err.Error(), "(SQLSTATE 22")
+}
+
+// insertBatchFn 是批次插入的统一入口（单事务）；包内测试替换它注入
+// 故障，生产路径恒为事务 + 分块插入。
+var insertBatchFn = func(ctx context.Context, h *Handler, batch []dbLogEntry) error {
+	return h.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return tx.Table(h.table).CreateInBatches(batch, insertChunkRows).Error
+	})
 }
 
 // batchAttemptError 为 flush 构建逐次尝试的失败报告。原始
@@ -413,7 +511,11 @@ func (h *Handler) recordToDBEntry(ctx context.Context, r slog.Record) dbLogEntry
 			h.errorHandler.Report(&mebsuta.HandlerError{Component: "database", Operation: "marshal", Err: fmt.Errorf("marshal fields: %w", err)})
 			data = []byte("{}")
 		}
-		entry.Fields = json.RawMessage(data)
+		// 兜底净化（0.1.0-40）：attrutil 只净化字符串叶子与键，KindAny
+		// 载荷（嵌套 map、结构体）里的 NUL 经 encoding/json 变成
+		// \u0000 转义落在产物里，jsonb 列在服务端拒绝该转义——一条含
+		// NUL 的属性曾让同批全部记录被拒（端到端复现，SQLSTATE 22P05）。
+		entry.Fields = json.RawMessage(textutil.SanitizeJSONBytes(data))
 	}
 
 	// 在签名之前执行单记录大小上界，签名覆盖的
@@ -472,9 +574,8 @@ var truncatedFieldsJSON = json.RawMessage(`{"mebsuta_truncated":true}`)
 // applyRecordLimit 对单条记录的编码大小（消息长度 +
 // fields JSON 长度）强制 cfg.MaxRecordBytes。超限记录保留
 // 消息——UTF-8 安全截断到放得下——但丢失
-// fields，替换为 mebsuta_truncated 标记；丢失计入
-// Dropped 并经限频丢弃报告呈现，与积压丢弃
-// 路径一致。
+// fields，替换为 mebsuta_truncated 标记；降级计入
+// Truncated 并经限频报告呈现。
 //
 // 没有该上界，积压（BatchSize*10 条无界大小）可因单条
 // 超大属性（如原始请求体）膨胀到数百 GB 常驻内存，
@@ -494,10 +595,16 @@ func (h *Handler) applyRecordLimit(entry *dbLogEntry) {
 	}
 	entry.Fields = truncatedFieldsJSON
 	entry.Message = textutil.TruncateUTF8(entry.Message, maxBytes-len(entry.Fields))
-	h.queue.NoteDrop(1, &mebsuta.HandlerError{
-		Component: "database", Operation: "write",
-		Err: fmt.Errorf("record exceeds MaxRecordBytes (%d bytes): fields replaced with truncation marker, message truncated", maxBytes),
-	})
+	// 0.1.0-40：截断是降级不是丢失——改记 Truncated()，不再混入
+	// Dropped()。"截断后完整落库"的记录此前让 Dropped 虚高，运维无法
+	// 区分"丢了"与"瘦身了"。
+	h.truncated.Add(1)
+	if h.shouldReportDrop() {
+		h.errorHandler.Report(&mebsuta.HandlerError{
+			Component: "database", Operation: "write",
+			Err: fmt.Errorf("record exceeds MaxRecordBytes (%d bytes): fields replaced with truncation marker, message truncated (total truncated: %d)", maxBytes, h.truncated.Load()),
+		})
+	}
 }
 
 // SetLevel 运行时热调级别（0.1.0-14）。仅当构造期 Level 传入
@@ -517,12 +624,18 @@ func (h *Handler) SetErrorHandler(fn mebsuta.ErrorHandler) {
 func (*Handler) SelfBuffered() {}
 
 // Dropped 返回本 handler 丢失的记录总数：积压满、关闭后写入、flush
-// 批次丢失（重试耗尽/关停取消），以及超过 MaxRecordBytes 的记录
-// （原始 fields 内容被替换为截断标记，因此未截断形态的丢失也计入
-// 此处）。单一事实源是内部 Queue（队列内丢弃 + NoteDrop 的队列外
-// 丢弃同一计数），它是 mebsuta.AsyncDropped 在 database 侧的对应物。
+// 批次丢失（重试耗尽/关停取消/毒丸隔离）。单一事实源是内部 Queue
+// （队列内丢弃 + NoteDrop 的队列外丢弃同一计数），它是
+// mebsuta.AsyncDropped 在 database 侧的对应物。
 func (h *Handler) Dropped() int64 {
 	return h.queue.Dropped()
+}
+
+// Truncated 返回因超过 Config.MaxRecordBytes 而被降级（fields 替换为
+// 截断标记、消息截断）但仍完整落库的记录数。与 Dropped() 分列——
+// 降级可见但不计为丢失（0.1.0-40）。
+func (h *Handler) Truncated() int64 {
+	return h.truncated.Load()
 }
 
 // SignSkipped 返回因签名失败而未签名落库的记录数——

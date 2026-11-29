@@ -218,14 +218,16 @@ func TestPlaneRouter_SetLevelWalksAllPlanes(t *testing.T) {
 
 func TestPlaneRouter_SelfBufferedDetectedThroughPlane(t *testing.T) {
 	// UseAsync 包裹路由器:平面链内含自缓冲 handler 时必须被双重缓冲
-	// 检测发现(walk 穿透 fanout)。
+	// 检测发现(walk 穿透 fanout)。0.1.0-40 起拒绝以错误返回,不再
+	// 静默原样返回路由器。
 	buf := &planeSink{name: "buf", selfBuf: true}
 	logger, err := New(UsePlane(PlaneManagement, WithHandler(buf)))
 	require.NoError(t, err)
 
-	h := WithAsync(logger.Handler(), AsyncConfig{})
-	_, isAsync := h.(*AsyncHandler)
-	require.False(t, isAsync, "self-buffered handler inside plane → double-buffering refused")
+	_, err = NewAsyncHandler(logger.Handler(), AsyncConfig{})
+	require.Error(t, err, "self-buffered handler inside plane → double-buffering refused")
+	var ce *ConfigError
+	require.ErrorAs(t, err, &ce)
 }
 
 func TestUsePlane_Validation(t *testing.T) {
@@ -332,6 +334,13 @@ func TestPlaneRouter_TopLevelErrorHandlerReachesPlaneChains(t *testing.T) {
 	logger.Info("business", "big", big)
 	slog.New(logger.Handler()).With(PlaneAttr(PlaneManagement)).Info("mgmt", "big", big)
 
+	// 0.1.0-40：轮转错误改为异步派发（用户回调不再在上层锁内运行），
+	// 上报到达有短暂延迟——轮询等待两条链各一份。
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(ops) == 2
+	}, 2*time.Second, 10*time.Millisecond, "top-level WithErrorHandler must reach both plane chains")
 	mu.Lock()
 	defer mu.Unlock()
 	require.Equal(t, []string{"cleanup", "cleanup"}, ops,

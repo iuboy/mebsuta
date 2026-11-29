@@ -12,7 +12,14 @@ permissions:
 
 jobs:
   go:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 单元检查三平台矩阵（0.1.0-40）：filerotate 含 Windows 专属
+        # 逻辑（nofollow），权限/符号链接测试此前只在 ubuntu 验证过。
+        # 集成 job 保持 ubuntu（postgres service）。
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1

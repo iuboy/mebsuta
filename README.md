@@ -8,7 +8,7 @@
 解析到旧世系（v0.8.0），必须显式钉版本：
 
 ```bash
-go get github.com/iuboy/mebsuta@v0.1.0-31
+go get github.com/iuboy/mebsuta@v0.1.0-40
 ```
 
 可用版本见 [CHANGELOG](CHANGELOG.md)；标签列表以
@@ -120,15 +120,20 @@ OOM 面。`New(UseAsync(...))` 对超限配置返回 `*ConfigError`；直接调�
 
 ```go
 StdoutConfig{
-    Level:  slog.LevelInfo,  // 日志级别过滤
-    Format: "json",          // "json" 或 "console"
+    Level:     slog.LevelInfo, // 日志级别过滤
+    Format:    "json",         // "json" 或 "console"
+    AddSource: false,          // true → 输出附带调用点 "source"（默认关闭，按 PC 缓存）
 }
 
 FileConfig{
-    Level:  slog.LevelInfo,
-    Format: "json",
+    Level:     slog.LevelInfo,
+    Format:    "json",
+    AddSource: false,
 }
 ```
+
+`MaxRecordBytes`（0 = 不限，默认）开启大小预算时取值须 `>= 128`
+（envelope 自身的最小开销）且 `<= 8MiB`，越界以 `*ConfigError` 拒绝。
 
 ### filerotate.Config
 

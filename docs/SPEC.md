@@ -15,7 +15,10 @@ JSON 契约使用一个稳定的 envelope：
 - `time`, `level`, `message`, `attributes` 为必选字段
 - `event_type`, `actor`, `success` 为审计可选字段
 - Mebsuta 使用 `message` 而非 `msg`，与 OpenTelemetry Logs Data Model 对齐
-- RFC 5424 syslog transport 保持独立；嵌入 syslog 的 JSON 使用相同契约
+- RFC 5424 syslog transport 保持独立；嵌入 syslog 的 JSON（JSONInMessage）
+  使用相同契约——审计波段的 event_type/actor/success 同样提升为顶层键
+  （0.1.0-40 起；syslog 侧预设与记录属性在入口合并，提升仅发生在审计
+  波段，保守于根包规则）。超预算输出保证 envelope 完整且恒为合法 JSON。
 
 ## Contract Evolution
 
@@ -97,6 +100,8 @@ Optional top-level keys:
 - `event_type` for audit events
 - `actor` for audit actor identity
 - `success` for audit success state
+- `source` for the call site（`StdoutConfig`/`FileConfig.AddSource`，
+  0.1.0-40 起默认关闭、开启后按 PC 缓存）
 
 顶层键由 Mebsuta 保留。具有预留名称的 attributes 在类型匹配时提升为顶层字段：
 
@@ -106,14 +111,14 @@ Optional top-level keys:
 
 提升规则按级别区分信任锚：
 
-- **AUDIT 级记录**（`level == "AUDIT"`）：preset attributes（`WithAttrs` 在 logger 构造期设置）与 record attributes（单次调用携带）均可提升；同名冲突时 preset 值胜出，record 值保留在 `attributes` 中作为证据。
+- **AUDIT 波段记录**（`level >= LevelAudit`，0.1.0-40 起波段化判定）：preset attributes（`WithAttrs` 在 logger 构造期设置）与 record attributes（单次调用携带）均可提升；同名冲突时 preset 值胜出，record 值保留在 `attributes` 中作为证据。
 - **非 AUDIT 级记录**：仅 preset attributes 提升。record 级同键 attributes 一律留在 `attributes` 下——普通日志站点不能伪造 `actor`/`event_type`/`success`。
 
 类型不匹配的值（如 `event_type` 非 string）不提升，保留在 `attributes` 下。其他用户 attributes 必须保留在 `attributes` 下。分组 attributes 使用点分隔键扁平化，例如 `request.id`；分组内的预留键不参与提升。
 
 当 attributes 因数量上限、键长上限或嵌套深度上限被丢弃/截断时，JSON 输出在 `attributes._truncated` 写入 `true` 作为缺省标记（与 syslog handler 的 `_truncated` PARAM-NAME 对齐）；未发生截断时该键不存在。
 
-**单条记录大小预算（0.1.0-36 起）**：`StdoutConfig`/`FileConfig` 的 `MaxRecordBytes`（0 = 不限，默认）限制单条记录编码后的大小。JSON 路径两级兜底——超预算一半的字符串值先被 UTF-8 安全截断（标记置位、其余属性保留）；编码后仍超限时 attributes 整体替换为 `{"_truncated":true}`、消息截断，行保证不超预算。console 路径超限行文本截断并追加 `[truncated]` 标记。
+**单条记录大小预算（0.1.0-36 起）**：`StdoutConfig`/`FileConfig` 的 `MaxRecordBytes`（0 = 不限，默认）限制单条记录编码后的大小；取值须 `>= 128`（envelope 最小开销）且 `<= 8MiB`，越界以 `*ConfigError` 拒绝（0.1.0-40）。JSON 路径两级兜底——超预算一半的字符串值先被 UTF-8 安全截断（标记置位、其余属性保留）；编码后仍超限时首先丢弃可选的 `source`、attributes 整体替换为 `{"_truncated":true}`、消息截断，行保证不超预算（envelope 键 time/level/message/attributes 恒在，审计契约字段保留）。console 路径超限行文本截断并追加 `[truncated]` 标记。
 
 ### JSON Schema
 
@@ -388,7 +393,9 @@ Multi-output handler 必须：
   只作用于所在层的链:顶层装饰默认链,平面内装饰该平面链。
 - `CloseAll`/`SetLevel`/`SetFileMaxAge` 与双重缓冲检测穿透全部平面链。
 - `Enabled` 按记录的可能目的地判定:显式标记平面的视图由该平面链
-  判定;其余视图由默认链判定。
+  判定;其余视图由默认链判定;配置了审计面时,审计波段的记录由审计链
+  判定(0.1.0-40——默认链级别高于 LevelAudit 时审计记录曾在 Enabled
+  处被判丢弃)。
 
 ## Handler 通用契约
 
@@ -396,10 +403,18 @@ Multi-output handler 必须：
 
 1. **丢弃可见**：每条被丢弃的记录计入该 handler 的 `Dropped()`；`mebsuta.Dropped(handler)` 对 handler 图求和。
 2. **失败可感知**：每个内部失败携带原因经 ErrorHandler 上报，限频每秒至多一次；不静默。
-3. **panic 遏制**：用户回调（ErrorHandler、HandlerMetrics、ContextExtractor）与内层 handler 的 panic 不越出库边界。
+3. **panic 遏制**：用户回调（ErrorHandler、HandlerMetrics、ContextExtractor、mbta OnResult）与内层 handler 的 panic 不越出库边界。
+   0.1.0-40 起包括 ErrorHandler 自身：全部内部错误上报的唯一入口
+   （`handlerkit.ReportError`/`ErrorSlot.Report`）统一恢复回调 panic 并
+   降级为 stderr 写——后台 goroutine（syslog 重连、database flush、
+   queue 异步投递）中的上报不再裸调用用户回调。
 4. **Close 有界且幂等**：Close 返回时，此前接受的记录要么送达、要么计入 `Dropped()` 并上报；第二次 Close 返回 nil。
 5. **关闭后写入**：`Handle` 返回 error 并计入 `Dropped()`。
-6. **配置 fail-fast**：越界配置以 `*ConfigError` 拒绝，不静默钳制。
+6. **配置 fail-fast**：越界配置以 `*ConfigError` 拒绝，不静默钳制
+   （0.1.0-40 起为真：database/mbta 的 BatchSize/RetryDelay/MaxRetries/
+   MaxRecordBytes 与根包 MaxRecordBytes 的历史钳制全部改为拒绝；
+   MaxRecordBytes 另有 128 字节下限——更小的预算无法兑现"行不超
+   预算"）。
 
 **Pass/fail criteria:**
 - 关闭后 `Handle` 返回非 nil error 且 `Dropped()` 递增
@@ -462,7 +477,7 @@ Audit 记录**不**完全绕过 Async 缓冲 — 它们进入同一个 channel �
 
 `CloseAll` 通过 `handlerUnwrapper` 接口递归解包装饰器链，对每层实现 `io.Closer` 的调用 `Close()`，从最外层到最内层：
 
-1. **Async**: 设置 closed 标志，关闭 channel（写锁排除所有在途发送者），等待后台 goroutine 排干剩余记录，最后取消 background context，然后传播到 inner handler。
+1. **Async**: `queue.StartClose()` 关闭底层 channel（写锁排除所有在途发送者），等待后台 goroutine 排干剩余记录，最后取消 background context，然后传播到 inner handler（0.1.0-35 迁移至 `handlerkit.Queue` 后的准确表述）。
 2. **Sampling**: `Close()` 为 no-op——窗口重置在 `Handle()` 中惰性完成，没有后台 goroutine 需要停止。
 3. **Metrics**: 无 `Close()` 实现。对 close 传播透明。
 4. **safeMulti**: 对每个子 handler 调用 `CloseAll()`，聚合错误。
@@ -496,10 +511,14 @@ Audit 记录**不**完全绕过 Async 缓冲 — 它们进入同一个 channel �
 
 `Required`
 
-- 避免 sanitized config 输出中记录原始数据库密码
+- 避免 sanitized config 输出中记录原始数据库密码（含 JSON 路径：
+  `database.Config`/`mbta.Config`/`telemetry.Config` 的 MarshalJSON
+  脱敏 DSN/Token/Headers，`IntegritySigner` 不序列化——0.1.0-40）
 - 验证数据库表标识符
 - Unix 平台使用受限日志文件权限 (`0600`)
-- 避免异常值产生 invalid JSON
+- 避免异常值产生 invalid JSON；数据库侧属性值净化保证 jsonb 列可
+  接受（NUL 剥除/转义改写、非法 UTF-8 → U+FFFD——0.1.0-40，一条脏
+  属性曾拖垮整个 INSERT 批次）
 
 `Recommended`
 

@@ -292,16 +292,10 @@ func TestNew_UseAsyncOverLimitFailsFast(t *testing.T) {
 // 超限缓冲;New 路径(UseAsync)以 *ConfigError 快速失败。
 func TestWithAsync_OverLimitRejected(t *testing.T) {
 	inner := &countHandler{}
-	var reported []string
-	SetDefaultErrorHandler(func(he *HandlerError) { reported = append(reported, he.Err.Error()) })
-	defer SetDefaultErrorHandler(nil)
-
-	h := WithAsync(inner, AsyncConfig{BufferSize: 1 << 30}) // ~100GB of slots unclamped
-	require.Equal(t, slog.Handler(inner), h, "inner returned unchanged on misconfiguration")
-	require.NotEmpty(t, reported, "misconfiguration reported via the error chain")
-
-	_, err := NewAsyncHandler(inner, AsyncConfig{BufferSize: 1 << 30})
-	require.Error(t, err, "New path fails fast")
+	// 0.1.0-40：With* 兼容包装删除后，误配在 NewAsyncHandler 直接
+	// fail-fast——不再有"错误链上报 + 原样返回 inner"的静默降级形态。
+	_, err := NewAsyncHandler(inner, AsyncConfig{BufferSize: 1 << 30}) // ~1e9 slots
+	require.Error(t, err, "misconfiguration fails fast")
 	var cfgErr *ConfigError
 	require.ErrorAs(t, err, &cfgErr, "error is a *ConfigError")
 }

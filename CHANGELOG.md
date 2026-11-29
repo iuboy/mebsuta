@@ -12,6 +12,123 @@
 版本号已被占用即视为重复：rev 向后延续至下一个未占用值，已发布版本号永不
 重用或覆盖。
 
+## [0.1.0-40] - 2026-11-29
+
+### Fixed — 全量审查修复（P0 崩溃/丢数据三项 + P1/P2 收口）
+
+- **P0-1 重入 ErrorHandler 致命死锁**：`contractJSONHandler` 在持有编码
+  互斥锁时调用 `w.Write`，`filerotate.Writer.Write` 的失败路径同步触发
+  OnError → FileHandler 桥接 → 用户 ErrorHandler——回调经同一 logger
+  记录时再次取锁，fatal deadlock（模拟磁盘满复现，退出码 2）。修复：
+  filerotate 的写路径错误改为异步派发（`dispatchRotateErrors`），回调
+  运行时上层锁已释放；Close 路径保持同步。
+- **P0-2 属性含 NUL 时 database 整批丢失**：encoding/json 把 NUL 编码
+  为 `\u0000`，jsonb 列在服务端拒绝（SQLSTATE 22P05）——一条脏属性曾
+  让同批全部记录丢失且 3 次重试全部复现（端到端复现）。修复三层：
+  attrutil 字符串叶子与键净化（`textutil.SanitizeText`）；`fields`
+  marshal 后兜底改写 `\u0000` → `\ufffd`（`textutil.SanitizeJSONBytes`，
+  覆盖 KindAny 载荷）；flush 对数据类错误（SQLSTATE 22 类）不再重试，
+  改为**毒丸二分隔离**——好记录成批获救、毒丸单条定位丢弃。
+  `SpanExporter`/`MetricExporter` 的属性 JSON 与 span/metric 名同规则
+  清洗。
+- **P0-3 用户 ErrorHandler panic 击杀进程**：`handlerkit.ReportError`
+  是全部内部错误上报的唯一入口，后台 goroutine（syslog 重连、database
+  flush、mbta result worker、queue 异步投递）没有恢复——回调 panic
+  直接致命（复现，退出码 2）。修复：入口统一 recover + stderr 兜底；
+  mbta 的用户 OnResult 回调同规则遏制。
+- **P1 构造失败静默降级与资源泄漏**：`WithAsync` 双重缓冲失败、
+  `UseMetrics(nil)`、`UseContextExtractor(nil)` 此前只写 stderr，
+  `New` 返回成功而装饰器静默缺席（SilentErrorHandler 下零信号）——
+  `With*` 兼容包装删除，装饰器构造错误经 `New` 传播；选项/中间件/
+  平面链中途失败时关闭已构建的 handler（100 次失败构造曾泄漏 200 个
+  fd，实验复现）。
+- **P1 otlp handler 不解析 LogValuer**：包装脱敏 LogValuer 的原始
+  结构体以 `%v` 泄漏给下游（实验复现）。发射前解析（自引用渲染占位）；
+  error 渲染消息、`[]byte` 渲染字符串。
+- **P1 syslog JSON-in-message 截断丢 envelope**：事后文本切割曾让大
+  属性把 level/message/time 挤出输出、或在字符串外切口产出非法 JSON
+  （实验复现）。改为结构化预算：值级预裁剪 → attributes 换标记 + 消息
+  减半循环，envelope 恒完整、输出恒为合法 JSON（`truncateJSONPayload`
+  取代 `truncateJSON`，B17 硬化随宿主退役）。
+- **P1 签名密钥经 JSON 泄漏**：`database.Config.MarshalJSON` 只脱敏
+  DSN，`IntegritySigner` 的导出字段（密钥）以 base64 进入序列化产物
+  （实验复现）。JSON 路径 signer 置 null，与 String/GoString 只打印
+  算法名的纪律一致。`mbta.Config`/`telemetry.Config` 新增 MarshalJSON
+  （Token/Headers 掩码；函数字段经 `json:"-"` 排除——nil 命名函数类型
+  同样被 encoding/json 拒绝，曾让 Config 经 slog.Any 记录时触发整条
+  降级）。
+- **P1 轮转持续失败无退避**：每次 Write 重付 sync+close+rename+open
+  并 1:1 触发 OnError（实测 ~4.3ms/条、文件突破上限后不受控，实验
+  复现）。新增 1s 轮转失败冷却窗，窗内跳过重试（回归测试：20 次失败
+  写入从 ~86ms 降至 ~53µs）。
+- **P2 一批正确性收口**：
+  - 审计波段化：`LevelName` 与 JSON 审计字段提升以 `>= LevelAudit`
+    判定（LevelAudit+1 此前渲染 "ERROR+5" 且不提升，与 OTel 侧
+    SeverityNumber=21 不一致）。
+  - audit：空 `EventType` 回退 `EventSystem`（空审计行曾无 event_type）；
+    权威 `event_type` 键值对前置（悬空键曾把它挤错配对）；奇数参数
+    末尾悬空键透传（!BADKEY），不再静默丢弃。
+  - 平面：`Enabled` 感知审计面（默认链级别高于 LevelAudit 时审计记录
+    曾在 Enabled 处丢失）；后到平面标记重绑定随迁预设与 group。
+  - filerotate：残留压缩跳过守卫改经 `root.Stat`（裸 `os.Stat` 按 CWD
+    解析相对名，守卫从不命中，曾重复压缩并覆盖 .gz）；SD-PARAM 转义
+    与 MSG 共用同一行终止集合（U+2028/2029/NEL）。
+  - JSON 编码失败的第一级降级保留 envelope（attributes 换携带原因的
+    截断标记，message/level/审计字段原样），最小回退记录降为最后手段；
+    C4 全量兜底首先丢弃 `source` 换出空间。
+  - database：超限截断从 `Dropped()` 分列到 `Truncated()`——降级可见
+    但不计为丢失。
+- **遥测**：`StdoutConfig`/`FileConfig` 新增 `AddSource`（默认关闭——
+  source 曾无条件开启且不可关，与 slog 默认相反，每条记录付调用点
+  解析代价；开启后按 PC 缓存）。同机基准（写 /dev/null，2026-11-29）：
+  JSON 路径 1673→1574 ns/op、512B/13→264B/11 allocs，与
+  slog.JSONHandler（约 1020ns、0 allocs）的差距从 ~64% 收窄到 ~54%
+  ——残余差距来自契约 map/池化与 NaNSafe 净化，见 docs/BENCHMARKS.md
+  的环境说明。
+
+### Changed — 配置校验钳制改为拒绝（fail-fast 统一）
+
+SPEC 契约第 6 条"不静默钳制"此前与实现相矛盾，本次对齐声明与实现：
+
+- `database.Config`：`BatchSize` 超上限、`RetryDelay` 超上限、
+  `MaxRecordBytes` 负值/超上限 → `*ConfigError`（此前钳制/静默取默认）。
+- `mbta.Config`：`BatchSize` 超上限、`RetryDelay` 超上限、
+  `MaxRetries` 超上限 → `*ConfigError`（此前钳制；CHANGELOG 0.1.0-26
+  声称 RetryDelay 已改拒绝，代码仍在钳制，本次对齐）。
+- 根包 `StdoutConfig`/`FileConfig.MaxRecordBytes`：超上限从钳制改为
+  拒绝；新增下限 `minRecordBytes=128`——更小的预算无法兑现"行不超
+  预算"的承诺（64 字节预算曾产出 99 字节行，实验复现），小于下限的
+  正值拒绝。
+- `telemetry`：`SamplingRate` 为 NaN 拒绝（NaN 不满足任何比较，曾穿透
+  域检查进入 sampler）；`InsecureSkipVerify` 仅接受显式 https:// 端点
+  （裸 host:port 曾静默升级为不校验证书的 TLS）；`Validate` 不再改写
+  调用方的 `*DatabaseConfig`（规范化副本返回）。
+
+### 破坏性变更
+
+- **`WithAsync`/`WithSampling`/`WithMetrics`/`WithContextExtractor`
+  删除**：静默降级的兼容形态与 fail-fast 契约不相容。装饰器构造错误
+  现经 `New` 传播；手工包装用 `NewAsyncHandler`/`NewSamplingHandler`/
+  `NewMetricsHandler`/`NewContextExtractorHandler`。godoc 示例与仓库
+  内测试已同步迁移。
+- **`StdoutConfig`/`FileConfig` 新增 `AddSource`（默认关闭）**：JSON
+  输出的 `source` 键默认不再出现（SPEC schema 中 source 为可选键）。
+  需要调用点归因的部署显式 `AddSource: true`。
+- **钳制改拒绝**：见上节——依赖"超限被静默压到上限"的调用方改为显式
+  合规取值；错误均为 `*ConfigError`，可 `errors.As` 做字段级判断。
+- **AUDIT 波段化**：`level >= LevelAudit` 的自定义级别渲染 "AUDIT" 且
+  参与审计字段提升（此前渲染 "ERROR+5" 且不提升）。按 level 文本消费
+  的下游同步；`SeverityNumber` 不受影响。
+- **审计行的 event_type 前置**：console/text 输出中 event_type 出现在
+  属性首位（原为末尾）；悬空键透传为 `!BADKEY`（原被丢弃）。
+- **database 的 `Dropped()` 不再包含超限截断**：改查 `Handler.Truncated()`。
+- **syslog JSON-in-message 预算语义**：超限输出保证 envelope 完整且恒
+  为合法 JSON（原为字节切割，可能丢 level/message 或产出非法 JSON）。
+  依赖旧切割行为的消费方（不应存在）需知悉。
+- **JSON 属性值净化**：stdout/file JSON、syslog JSON、database fields
+  的字符串值与键中的非法 UTF-8 → U+FFFD、NUL 剥除/转义改写。合法输入
+  零差异；携带脏值的输出形态变化（知情记录）。
+
 ## [0.1.0-39] - 2026-11-24
 
 ### Fixed — 审查 U 条目收尾(U2/U3/U5/U8/U9)

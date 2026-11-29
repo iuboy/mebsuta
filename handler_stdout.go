@@ -35,7 +35,7 @@ func newStdoutHandlerWithWriter(w io.Writer, cfg StdoutConfig) (*StdoutHandler, 
 		handlerCore: newHandlerCore(),
 		cfg:         cfg,
 	}
-	h.inner = newInnerHandler(w, EncodingType(cfg.Format), replaceAttr(cfg.Timezone), cfg.Timezone, cfg.MaxRecordBytes)
+	h.inner = newInnerHandler(w, EncodingType(cfg.Format), replaceAttr(cfg.Timezone), cfg.Timezone, cfg.MaxRecordBytes, cfg.AddSource)
 	return h, nil
 }
 
@@ -67,14 +67,14 @@ func (h *StdoutHandler) WithGroup(name string) slog.Handler {
 	}
 }
 
-// Close 是 no-op：stdout 无需关闭。
-
 // SetLevel 运行时热调级别（0.1.0-14）。仅当构造期 Level 传入
 // *slog.LevelVar 时生效并返回 true；固定级别返回 false（进入
 // mebsuta.SetLevel 的 skipped 诚实面）。
 func (h *StdoutHandler) SetLevel(level slog.Level) bool {
 	return handlerkit.NewLevelGate(h.cfg.Level).Set(level)
 }
+
+// Close 是 no-op：stdout 无需关闭。
 func (h *StdoutHandler) Close() error {
 	return nil
 }
@@ -124,16 +124,19 @@ func replaceAttr(loc *time.Location) func([]string, slog.Attr) slog.Attr {
 // maxRecordBytes 是单条记录编码后的大小预算（C4，0 = 不限）：JSON
 // 路径在 contractJSONHandler 内以结构化 _truncated 标记完成；console
 // 路径经 budgetLineWriter 文本截断。
-func newInnerHandler(w io.Writer, format EncodingType, replaceAttr func([]string, slog.Attr) slog.Attr, loc *time.Location, maxRecordBytes int) slog.Handler {
+// source 控制调用点归因（JSON 的 "source" 键 / TextHandler 的
+// AddSource）；默认关闭（0.1.0-40）。
+func newInnerHandler(w io.Writer, format EncodingType, replaceAttr func([]string, slog.Attr) slog.Attr, loc *time.Location, maxRecordBytes int, source bool) slog.Handler {
 	opts := &slog.HandlerOptions{
 		Level:       slog.LevelDebug, // 级别过滤由外层 handler 控制
 		ReplaceAttr: replaceAttr,
+		AddSource:   source,
 	}
 	switch format {
 	case Console:
 		return slog.NewTextHandler(newBudgetLineWriter(w, maxRecordBytes), opts)
 	default:
-		return newContractJSONHandlerBudget(w, loc, maxRecordBytes)
+		return newContractJSONHandlerBudget(w, loc, maxRecordBytes, source)
 	}
 }
 

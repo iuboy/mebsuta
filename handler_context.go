@@ -26,11 +26,6 @@ type contextExtractorHandler struct {
 	extract      ContextExtractor
 }
 
-// WithContextExtractor 包裹 inner，把从 context 提取的属性注入每条日志记录。
-//
-// nil 提取器是 no-op：原样返回 inner 而非换成丢弃 handler——因为一个
-// nil 回调就静默丢弃整条输出链（包括审计记录）远比跳过注入糟糕。
-// 若 inner 为 nil，返回 no-op 丢弃 handler。
 // NewContextExtractorHandler 包裹 inner，把从 context 提取的属性注入
 // 每条日志记录。inner 或 extract 为 nil 时以 *ConfigError 拒绝——
 // 一个 nil 回调就静默丢弃整条输出链（含审计记录）远比显式报错糟糕。
@@ -43,21 +38,6 @@ func NewContextExtractorHandler(inner slog.Handler, extract ContextExtractor) (s
 		inner:        inner,
 		extract:      extract,
 	}, nil
-}
-
-// WithContextExtractor 是 NewContextExtractorHandler 的兼容薄包装
-// （0.1.0-26 起）：inner 为 nil 时返回丢弃 handler、extract 为 nil 时
-// 原样返回 inner，并经默认错误链上报。新代码用 New*。
-func WithContextExtractor(inner slog.Handler, extract ContextExtractor) slog.Handler {
-	h, err := NewContextExtractorHandler(inner, extract)
-	if err != nil {
-		handlerkit.ReportError(DefaultErrorHandler(), &HandlerError{Component: "context", Operation: "init", Err: err})
-		if inner == nil {
-			return discardHandler{}
-		}
-		return inner
-	}
-	return h
 }
 
 func (h *contextExtractorHandler) Enabled(ctx context.Context, level slog.Level) bool {
@@ -119,15 +99,6 @@ func (h *contextExtractorHandler) SetErrorHandler(fn ErrorHandler) {
 	h.errorHandler.Store(fn)
 	// propagateErrorHandler 也会经 unwrapHandler 递归触达 inner。
 }
-
-// discardHandler 是静默丢弃所有记录的 slog.Handler。
-// 当 nil handler 被传给构造函数时，它作为安全默认值使用。
-type discardHandler struct{}
-
-func (discardHandler) Enabled(context.Context, slog.Level) bool  { return false }
-func (discardHandler) Handle(context.Context, slog.Record) error { return nil }
-func (d discardHandler) WithAttrs([]slog.Attr) slog.Handler      { return d }
-func (d discardHandler) WithGroup(string) slog.Handler           { return d }
 
 var (
 	_ slog.Handler     = (*contextExtractorHandler)(nil)

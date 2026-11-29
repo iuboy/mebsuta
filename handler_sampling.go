@@ -5,8 +5,6 @@ import (
 	"io"
 	"log/slog"
 	"sync/atomic"
-
-	"github.com/iuboy/mebsuta/internal/handlerkit"
 	"time"
 )
 
@@ -63,17 +61,6 @@ func NewSamplingHandler(inner slog.Handler, cfg SamplingConfig) (slog.Handler, e
 		cfg:         cfg,
 		state:       s,
 	}, nil
-}
-
-// WithSampling 是 NewSamplingHandler 的兼容薄包装（0.1.0-26 起）：
-// inner 为 nil 时经默认错误链上报并原样返回。新代码用 New*。
-func WithSampling(inner slog.Handler, cfg SamplingConfig) slog.Handler {
-	h, err := NewSamplingHandler(inner, cfg)
-	if err != nil {
-		handlerkit.ReportError(DefaultErrorHandler(), &HandlerError{Component: "sampling", Operation: "init", Err: err})
-		return inner
-	}
-	return h
 }
 
 // Enabled 实现 slog.Handler。

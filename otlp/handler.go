@@ -191,7 +191,20 @@ func toOTelAttrs(prefix string, a slog.Attr) []attribute.KeyValue {
 // 无符号/时间/时长种类：超过 MaxInt64 的 uint64 与时间戳退化为十进制 /
 // RFC3339 字符串形式，而不是静默丢数据；时长转为 int64 纳秒（OTel 对
 // 时长的语义约定）。
+//
+// 0.1.0-40：KindLogValuer 在此解析——slog 契约要求 handler 发射前解析
+// LogValuer（值是惰性的，包装脱敏 LogValuer 的原始结构体曾原样进入
+// OTel 属性，把本应 REDACTED 的敏感值以 "%v" 泄漏给下游，实验复现）。
+// Resolve 对 LogValuer 链逐层求值；自引用（Resolve 后仍是 LogValuer）
+// 渲染为标记占位而非内部表示。error 值呈现其消息而非结构体；
+// []byte 按 UTF-8 字符串呈现（与 database/syslog 管线一致）。
 func toOTelValue(v slog.Value) attribute.Value {
+	if v.Kind() == slog.KindLogValuer {
+		v = v.Resolve()
+		if v.Kind() == slog.KindLogValuer { // 自引用的 LogValuer：不再展开
+			return attribute.StringValue("<logvaluer>")
+		}
+	}
 	switch v.Kind() {
 	case slog.KindString:
 		return attribute.StringValue(v.String())
@@ -211,7 +224,15 @@ func toOTelValue(v slog.Value) attribute.Value {
 		return attribute.StringValue(v.Time().Format(time.RFC3339Nano))
 	case slog.KindDuration:
 		return attribute.Int64Value(v.Duration().Nanoseconds())
-	default: // KindAny 及其余情况
+	case slog.KindAny:
+		if err, ok := v.Any().(error); ok {
+			return attribute.StringValue(err.Error())
+		}
+		if b, ok := v.Any().([]byte); ok {
+			return attribute.StringValue(string(b))
+		}
+		fallthrough
+	default: // map、切片等复合载荷：OTel 无对应种类，字符串化保留信息
 		return attribute.StringValue(fmt.Sprintf("%v", v.Any()))
 	}
 }

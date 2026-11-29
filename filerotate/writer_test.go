@@ -1,6 +1,7 @@
 package filerotate
 
 import (
+	"bytes"
 	"compress/gzip"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -547,6 +549,13 @@ func TestWriter_RotationRenameFailure(t *testing.T) {
 	_ = os.Chmod(dir, 0755)
 	_ = w.Close()
 
+	// 0.1.0-40：轮转错误异步派发（用户回调不在上层锁内运行）——
+	// 轮询等待回调落地。
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(errs) > 0
+	}, 2*time.Second, 10*time.Millisecond, "expected rotation error via SetOnError callback")
 	mu.Lock()
 	defer mu.Unlock()
 	require.NotEmpty(t, errs, "expected rotation error via SetOnError callback")
@@ -862,7 +871,13 @@ func TestWriter_WriteErrorReported(t *testing.T) {
 
 	_, err = w.Write([]byte("x"))
 	require.Error(t, err, "write to closed fd fails")
-	// reportRotateErrors 在 Write 尾部同步执行,无需等待。
+	// 0.1.0-40：错误上报改为异步派发（用户回调不再在上层锁内运行）
+	// ——轮询等待回调落地。
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(ops) > 0
+	}, 2*time.Second, 10*time.Millisecond, "write failure must reach OnError with Op=write")
 	mu.Lock()
 	defer mu.Unlock()
 	require.Contains(t, ops, "write", "write failure must reach OnError with Op=write")
@@ -910,4 +925,93 @@ func TestOpenAppend_NarrowsExistingMode(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = f.Close() }()
 	require.Equal(t, os.FileMode(0600), fi.Mode().Perm(), "existing mode narrowed to configured mode")
+}
+
+// skipIfRoot 让权限类断言在 root 下跳过（root 绕过 0500 权限）。
+func skipIfRoot(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission semantics not applicable on windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root user bypasses file permissions")
+	}
+}
+
+// TestWriter_RotationFailureCooldown（0.1.0-40 P1 回归）：持续失败的
+// 轮转（目录不可写）曾让每次 Write 都重付 sync+close+rename+open 并
+// 1:1 触发 OnError——实测 ~4.3ms/条、文件突破上限后不再受控。冷却窗
+// 内轮转必须跳过，每秒至多重试一次。
+func TestWriter_RotationFailureCooldown(t *testing.T) {
+	skipIfRoot(t)
+	dir := t.TempDir()
+	var reports atomic.Int64
+	noCompress := false
+	w, err := New(Config{Path: filepath.Join(dir, "app.log"), MaxSizeMB: 1,
+		Compress: &noCompress, OnError: func(error) { reports.Add(1) }})
+	require.NoError(t, err)
+	defer func() { _ = w.Close() }()
+
+	// 先垫到 960KiB（低于阈值），再让目录不可写。
+	chunk := strings.Repeat("x", 64<<10)
+	for range 15 {
+		_, err := w.Write([]byte(chunk))
+		require.NoError(t, err)
+	}
+	require.NoError(t, os.Chmod(dir, 0500))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+
+	start := time.Now()
+	_, _ = w.Write([]byte(chunk)) // 越过阈值:轮转失败,进入冷却
+	first := time.Since(start)
+	require.Less(t, first, 2*time.Second, "first failed rotation must not hang")
+
+	r0 := reports.Load()
+	start = time.Now()
+	for range 20 {
+		_, _ = w.Write([]byte("line\n"))
+	}
+	elapsed := time.Since(start)
+	require.Less(t, elapsed, 2*time.Second,
+		"cooldown window: 20 writes must not re-pay 20 full rotation attempts")
+	t.Logf("20 writes under persistent rotation failure took %v (reports before=%d after=%d)", elapsed, r0, reports.Load())
+}
+
+// TestCompressResidual_SkipsWhenGzExists（0.1.0-40 P2 回归）：跳过守卫
+// 曾用裸 os.Stat 解析相对名——按进程 CWD 而非日志目录查询，守卫从不
+// 命中，残留文件被重复压缩并覆盖已有的 .gz（实验复现）。守卫必须经
+// root 查询。
+func TestCompressResidual_SkipsWhenGzExists(t *testing.T) {
+	dir := t.TempDir()
+	base := "app.log.2026-01-02T15-04-05.000"
+	orig := []byte("residual payload")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, base), orig, 0600))
+
+	var gzBuf bytes.Buffer
+	zw := gzip.NewWriter(&gzBuf)
+	_, err := zw.Write(orig)
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+	gzPath := filepath.Join(dir, base+".gz")
+	require.NoError(t, os.WriteFile(gzPath, gzBuf.Bytes(), 0600))
+	old := time.Now().Add(-1 * time.Hour)
+	require.NoError(t, os.Chtimes(gzPath, old, old))
+
+	w, err := New(Config{Path: filepath.Join(dir, "app.log")}) // Compress 默认开
+	require.NoError(t, err)
+	require.NoError(t, w.Close()) // 等待残留压缩 worker 收敛
+
+	// 0.1.0-40：守卫经 root.Stat 正确命中——.gz 已存在时跳过重复
+	// 压缩。此前裸 os.Stat 按进程 CWD 解析相对名,守卫从不命中,
+	// 残留文件被重复压缩并覆盖已有的 .gz(实验复现)。
+	// 共存的残留原件由按龄/按数清理或运维处置,数据无损。
+	_, statErr := os.Stat(filepath.Join(dir, base))
+	require.NoError(t, statErr, "residual must be kept when its .gz already exists (skip, not recompress)")
+	got, err := os.ReadFile(gzPath)
+	require.NoError(t, err)
+	require.Equal(t, gzBuf.Bytes(), got, "existing .gz must not be overwritten")
+	fi, err := os.Stat(gzPath)
+	require.NoError(t, err)
+	require.True(t, fi.ModTime().Equal(old.Truncate(time.Second)) || fi.ModTime().Equal(old),
+		".gz must not be rewritten (mtime preserved, fs precision aside)")
 }

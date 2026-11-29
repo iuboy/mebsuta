@@ -196,19 +196,19 @@ func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
 	return h.safeSend(data, r.Level)
 }
 
-// Close 实现 io.Closer。
-//
-// 排空缓冲至多 closeDrainTimeout：黑洞对端让每条
-// 缓冲消息付出一次 3s 写超时，无界排空可能
-// 阻塞 Close（进而阻塞进程退出）数小时。超时时
-// 剩余消息被丢弃并上报。
-
 // SetLevel 运行时热调级别（0.1.0-14）。仅当构造期 Level 传入
 // *slog.LevelVar 时生效并返回 true；固定级别返回 false（进入
 // mebsuta.SetLevel 的 skipped 诚实面）。
 func (h *Handler) SetLevel(level slog.Level) bool {
 	return h.level.Set(level)
 }
+
+// Close 实现 io.Closer。
+//
+// 排空缓冲至多 closeDrainTimeout：黑洞对端让每条
+// 缓冲消息付出一次 3s 写超时，无界排空可能
+// 阻塞 Close（进而阻塞进程退出）数小时。超时时
+// 剩余消息被丢弃并上报。
 func (h *Handler) Close() error {
 	if !h.closing.CompareAndSwap(false, true) {
 		// 另一个 Close 正在运行（或已完成）：等待——上界为第一个
@@ -586,11 +586,28 @@ func (h *Handler) formatJSONMessage(entry logEntry, ts time.Time, priority int, 
 	// 规范文本映射唯一来源(B7):AUDIT 此前内联判断,现与根包 JSON/
 	// console/otlp/mbta 同源。
 	level := mebsuta.LevelName(entry.Level)
+	// 审计契约字段提升（0.1.0-40）：与根包 JSON 同一信任锚——审计
+	// 波段（≥ LevelAudit）的记录把 event_type/actor/success 提升到
+	// 顶层。SPEC 的"嵌入 syslog 的 JSON 使用相同契约"此前不成立：
+	// 全部属性平铺在 attributes 下，合规消费方按顶层键查询时
+	// syslog 输出永远查不到。syslog 的 WithAttrs/记录属性在 handler
+	// 入口已合并，无法区分预设与记录级——提升只发生在审计波段，
+	// 非审计记录的任何日志站点都不能伪造顶层字段（保守于根包规则）。
+	eventType, actor, success := attrutil.PromoteAuditFields(attributes, entry.Level >= mebsuta.LevelAudit)
 	logData := map[string]any{
 		"time":       ts.Format(time.RFC3339Nano),
 		"level":      level,
 		"message":    entry.Message,
 		"attributes": attributes,
+	}
+	if eventType != "" {
+		logData["event_type"] = eventType
+	}
+	if actor != "" {
+		logData["actor"] = actor
+	}
+	if success != nil {
+		logData["success"] = *success
 	}
 
 	jsonBytes, err := json.Marshal(logData)
@@ -607,21 +624,72 @@ func (h *Handler) formatJSONMessage(entry logEntry, ts time.Time, priority int, 
 			"time":       logData["time"],
 			"level":      logData["level"],
 			"message":    entry.Message,
-			"attributes": map[string]any{"_error": "field marshaling failed"},
+			"attributes": map[string]any{"_truncated": true, "_error": "field marshaling failed"},
+		}
+		if eventType != "" {
+			safeData["event_type"] = eventType
+		}
+		if actor != "" {
+			safeData["actor"] = actor
+		}
+		if success != nil {
+			safeData["success"] = *success
 		}
 		jsonBytes, _ = json.Marshal(safeData)
 	}
-	cleaned := string(jsonBytes)
-	if len(cleaned) > maxMsgSize {
-		cleaned = truncateJSON(cleaned, maxMsgSize)
+	// 大小预算（0.1.0-40 重做）：此前的 truncateJSON 对序列化后的
+	// 文本做字节切割——切口落在字符串外时产出非法 JSON（数值数组
+	// 实验），落在 envelope 字段上时 level/message/time 整体丢失。
+	// 现在结构化裁剪：值级预裁剪 → 兜底（attributes 替换为标记 +
+	// 消息减半循环），envelope 四键始终在，输出恒为合法 JSON。
+	if len(jsonBytes) > maxMsgSize {
+		jsonBytes = truncateJSONPayload(logData, maxMsgSize)
 	}
 
 	if !h.cfg.RFC3164 {
 		return fmt.Sprintf(`<%d>1 %s %s %s %d - - %s`,
-			priority, ts.Format(rfc5424TimeLayout), host, h.cfg.Tag, procid, cleaned) + "\n"
+			priority, ts.Format(rfc5424TimeLayout), host, h.cfg.Tag, procid, jsonBytes) + "\n"
 	}
 	return fmt.Sprintf(`<%d>%s %s %s[%d]: %s`,
-		priority, ts.Format("Jan _2 15:04:05"), host, h.cfg.Tag, procid, cleaned) + "\n"
+		priority, ts.Format("Jan _2 15:04:05"), host, h.cfg.Tag, procid, jsonBytes) + "\n"
+}
+
+// truncateJSONPayload 在 maxBytes 内重编 logData：先值级预裁剪（超过
+// 预算一半的字符串值截到一半，UTF-8 安全，标 _truncated，与根包 C4
+// 同一形态），仍超限则 attributes 整体替换为 _truncated 标记、消息
+// 减半循环（吸收 \uXXXX 转义膨胀）。time/level/message/attributes
+// 四个 envelope 键始终保留，返回值恒为合法 JSON。
+func truncateJSONPayload(logData map[string]any, maxBytes int) []byte {
+	if m, ok := logData["attributes"].(map[string]any); ok {
+		trimmed := false
+		limit := maxBytes / 2
+		for k, v := range m {
+			if s, ok := v.(string); ok && len(s) > limit {
+				m[k] = textutil.TruncateUTF8(s, limit)
+				trimmed = true
+			}
+		}
+		if trimmed {
+			m["_truncated"] = true
+		}
+	}
+	msg, _ := logData["message"].(string)
+	for {
+		data, err := json.Marshal(logData)
+		if err == nil && len(data) <= maxBytes {
+			return data
+		}
+		// 编码失败或仍超预算：attributes 整体让位，消息减半。
+		logData["attributes"] = map[string]any{"_truncated": true}
+		if msg == "" {
+			// envelope 固定开销远小于 syslog 的 4KiB 帧预算，
+			// 消息清空后必然放得下——此分支为防御性兜底。
+			data, _ := json.Marshal(logData)
+			return data
+		}
+		msg = textutil.TruncateUTF8(msg, len(msg)/2)
+		logData["message"] = msg
+	}
 }
 
 func (h *Handler) formatStructuredMessage(entry logEntry, ts time.Time, priority int, host string, procid int) string {
@@ -777,8 +845,9 @@ var builderPool = sync.Pool{
 	New: func() any { return new(strings.Builder) },
 }
 
-// escapeSDValue 按 RFC5424 转义 PARAM-VALUE（"、\、]），关键的是
-// 把控制字符替换为空格。RFC5424 没有针对它们的转义语法，
+// escapeSDValue 按 RFC5424 转义 PARAM-VALUE（"、\、]），并把控制字符
+// 与 U+2028/2029/NEL 替换为空格（0.1.0-40 起与 safeMessageForLog 同一
+// 行终止集合）。RFC5424 没有针对它们的转义语法，
 // SD-PARAM 中的裸 LF/CR 会在 LF 分帧的 TCP 传输上提前终止帧，
 // 让攻击者可控的属性值走私整条伪造的 syslog 消息
 // （msg smuggling）。
@@ -797,7 +866,7 @@ func escapeSDValue(s string) string {
 			b.WriteString(`\\`)
 		case r == ']':
 			b.WriteString(`\]`)
-		case r < 0x20 || r == 0x7f:
+		case sdUnsafeRune(r):
 			b.WriteByte(' ')
 		default:
 			b.WriteRune(r)
@@ -898,8 +967,7 @@ func safeMessageForLog(msg string) string {
 		// C0 控制字符之外,U+2028/2029(行分隔/段落分隔)、NEL(U+0085)
 		// 也是可感知的行终止——依赖它们的接收端会把一条 MSG 拆成
 		// 多行,伪造帧(F3);DEL(0x7f)同为不可打印控制面,一并清洗。
-		switch {
-		case r >= 0 && r <= 31, r == 0x7f, r == 0x85, r == 0x2028, r == 0x2029:
+		if sdUnsafeRune(r) {
 			return ' '
 		}
 		return r
@@ -907,107 +975,16 @@ func safeMessageForLog(msg string) string {
 	return strings.TrimSpace(spaceRe.ReplaceAllString(cleaned, " "))
 }
 
-func truncateJSON(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
+// sdUnsafeRune 报告 r 是否必须从可读文本中清除：C0/DEL 之外，
+// U+2028/2029 与 NEL(U+0085) 也是可感知的行终止——依赖它们的接收端
+// 会把一条记录拆成多行，伪造帧（F3）。MSG 路径（safeMessageForLog）
+// 与 SD-PARAM 路径（escapeSDValue）共用同一集合（0.1.0-40）。
+func sdUnsafeRune(r rune) bool {
+	switch {
+	case r >= 0 && r <= 31, r == 0x7f, r == 0x85, r == 0x2028, r == 0x2029:
+		return true
 	}
-
-	// walkJSON 跟踪 s 前缀的括号深度与字符串状态，
-	// 返回括号栈以及是否结束于字符串内部。
-	walkJSON := func(prefix string) (stack []byte, inStr bool) {
-		escaped := false
-		for i := 0; i < len(prefix); i++ {
-			c := prefix[i]
-			if escaped {
-				escaped = false
-				continue
-			}
-			if c == '\\' && inStr {
-				escaped = true
-				continue
-			}
-			if c == '"' {
-				inStr = !inStr
-				continue
-			}
-			if inStr {
-				continue
-			}
-			switch c {
-			case '{', '[':
-				stack = append(stack, c)
-			case '}':
-				if len(stack) > 0 && stack[len(stack)-1] == '{' {
-					stack = stack[:len(stack)-1]
-				}
-			case ']':
-				if len(stack) > 0 && stack[len(stack)-1] == '[' {
-					stack = stack[:len(stack)-1]
-				}
-			}
-		}
-		return
-	}
-
-	// 第一遍：以宽松预算截断以估算后缀长度。
-	// 至少为 "..." 加闭引号与闭括号预留 3 字节。
-	budget := maxBytes - 3
-	if budget < 3 {
-		budget = 3
-	}
-	truncated := s[:textutil.RuneBoundary(s, budget)]
-	stack, inStr := walkJSON(truncated)
-
-	// 构建后缀并测量其确切长度。
-	suffixLen := 3 // "..."
-	if inStr {
-		suffixLen++ // 闭 '"'
-	}
-	suffixLen += len(stack) // 闭括号
-
-	// 第二遍：用精确后缀长度做精确截断。
-	// 循环以防新截断点改变括号状态
-	//（只会让所需后缀变短）。
-	for {
-		preciseBudget := maxBytes - suffixLen
-		if preciseBudget < 0 {
-			preciseBudget = 0
-		}
-		truncated = s[:textutil.RuneBoundary(s, preciseBudget)]
-		// B17:切口落在转义序列中间(悬空 `\` 或被切断的 `\uXXXX`)
-		// 会与 "..." 后缀组成非法 JSON——回退切口至安全位置后再走
-		// 状态机。RuneBoundary 只保证 rune 边界,不保证转义完整。
-		if _, isStr := walkJSON(truncated); isStr {
-			truncated = trimBrokenEscapeTail(truncated)
-		}
-		stack, inStr = walkJSON(truncated)
-
-		newSuffixLen := 3
-		if inStr {
-			newSuffixLen++
-		}
-		newSuffixLen += len(stack)
-		if newSuffixLen <= suffixLen {
-			// 后缀已稳定（只会变短）。直接跳出，不再
-			// 重新赋值 suffixLen——循环后不再读取它。
-			break
-		}
-		suffixLen = newSuffixLen
-	}
-
-	var suffix strings.Builder
-	suffix.WriteString("...")
-	if inStr {
-		suffix.WriteByte('"')
-	}
-	for i := len(stack) - 1; i >= 0; i-- {
-		if stack[i] == '{' {
-			suffix.WriteByte('}')
-		} else {
-			suffix.WriteByte(']')
-		}
-	}
-	return truncated + suffix.String()
+	return false
 }
 
 // logEntry 是 slog.Record 的扁平化表示，供本包序列化：字段与
@@ -1045,48 +1022,3 @@ var (
 	_ io.Closer                   = (*Handler)(nil)
 	_ mebsuta.SelfBufferedHandler = (*Handler)(nil)
 )
-
-// trimBrokenEscapeTail 把落在转义序列中间的切口回退到安全位置(B17)。
-// 调用方应仅在切口位于字符串内部时调用(结构位置的切口没有转义状态)。
-func trimBrokenEscapeTail(s string) string {
-	for len(s) > 0 {
-		// 字符串内部任何尾部反斜杠都会把后缀的首字节(闭引号或 "...")
-		// 当作被转义字符——引号闭不上,串永不结束。全部回退。
-		bs := 0
-		for i := len(s) - 1; i >= 0 && s[i] == '\\'; i-- {
-			bs++
-		}
-		if bs > 0 {
-			s = s[:len(s)-bs]
-			continue
-		}
-		// 被切断的 \uXXXX:尾部 `u` 前是未转义的 `\`(其前反斜杠数为
-		// 奇数,即它是转义开始)且其后 hex 不足 4 位——回退到该 `\`
-		// 之前。`\\u` 的 u 是字面量,不触发。
-		if idx := strings.LastIndex(s, "u"); idx >= 1 && s[idx-1] == '\\' {
-			prefix := 0
-			for i := idx - 1; i >= 0 && s[i] == '\\'; i-- {
-				prefix++
-			}
-			if prefix%2 == 1 {
-				rest := s[idx+1:]
-				if len(rest) < 4 && allHex(rest) {
-					return s[:idx-1]
-				}
-			}
-		}
-		return s
-	}
-	return s
-}
-
-// allHex 报告 s 是否全为十六进制位(空串视为真——切口恰在 \u 之后
-// 同样是被切断的转义)。
-func allHex(s string) bool {
-	for _, c := range s {
-		if !strings.ContainsRune("0123456789abcdefABCDEF", c) {
-			return false
-		}
-	}
-	return true
-}

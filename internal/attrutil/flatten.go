@@ -55,7 +55,11 @@ func slogValueAny(v slog.Value, nan NaNBehavior, depth int) any {
 	}
 	switch v.Kind() {
 	case slog.KindString:
-		return v.String()
+		// U3 后续（0.1.0-40）：字符串叶子清洗为列可安全存储的 UTF-8。
+		// PostgreSQL 的 TEXT/jsonb 拒绝 NUL 与非法编码——一条含脏值的
+		// 属性曾让整个 INSERT 批次被拒（jsonb 侧端到端复现）。
+		// 合法输入零代价直通（SanitizeText 快速路径）。
+		return textutil.SanitizeText(v.String())
 	case slog.KindInt64:
 		return v.Int64()
 	case slog.KindUint64:
@@ -84,7 +88,7 @@ func slogValueAny(v slog.Value, nan NaNBehavior, depth int) any {
 		// 否则 json.Marshal 会把它们渲染成 "{}"。
 		if anyVal := v.Any(); anyVal != nil {
 			if err, ok := anyVal.(error); ok {
-				return err.Error()
+				return textutil.SanitizeText(err.Error())
 			}
 		}
 		return v.Any()
@@ -155,6 +159,9 @@ func flattenAttrTracked(out map[string]any, prefix string, attr slog.Attr, nan N
 		key = truncateToValidUTF8(key, maxKeyLen)
 		markTruncated(truncated)
 	}
+	// 键与值同规则清洗（0.1.0-40）：NUL 键经 encoding/json 编码为
+	// \u0000 后同样被 jsonb 列拒收。
+	key = textutil.SanitizeText(key)
 	if attr.Value.Kind() == slog.KindGroup {
 		for _, child := range attr.Value.Group() {
 			flattenAttrTracked(out, key, child, nan, depth+1, truncated)
@@ -181,6 +188,31 @@ func FlattenAttrsToMap(attrs []slog.Attr, nan NaNBehavior) map[string]any {
 // FormatTime 返回 UTC 时区、RFC3339Nano 格式的时间。
 func FormatTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
+}
+
+// PromoteAuditFields 从展平属性 map 中提升审计契约字段
+// （event_type/actor/success），返回值从 map 移除。类型不匹配的键保留在
+// map 内（留作证据）。auditBand 为 false 时不提升任何字段——调用方以
+// 记录级别是否处于审计波段（level >= mebsuta.LevelAudit）作信任锚：普通
+// 日志站点不能借键冲突伪造审计字段（与根包 JSON 契约同一规则；0.1.0-40
+// 抽出共享实现，syslog 的 JSON-in-message 路径因此获得相同的顶层提升）。
+func PromoteAuditFields(m map[string]any, auditBand bool) (eventType, actor string, success *bool) {
+	if !auditBand {
+		return "", "", nil
+	}
+	if v, ok := m["event_type"].(string); ok {
+		eventType = v
+		delete(m, "event_type")
+	}
+	if v, ok := m["actor"].(string); ok {
+		actor = v
+		delete(m, "actor")
+	}
+	if v, ok := m["success"].(bool); ok {
+		success = &v
+		delete(m, "success")
+	}
+	return eventType, actor, success
 }
 
 // truncateToValidUTF8 委托给 internal/textutil（硬切风格、无标记）——

@@ -26,27 +26,40 @@ go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 | Level filtering drops lower-severity records | P0 | `TestFileHandler_LevelFilter`, `TestStdoutHandler_LevelFilter` | covered | Audit 必须通过 Error-level handler |
 | Audit records pass through Error-level filtering | P0 | `TestWithSampling_AuditAlwaysRecorded`, `audit.TestLevelAudit_Value` | covered | SPEC 要求 Audit >= Error severity |
 | File handler writes concurrently without record loss | P0 | `TestFileHandler_ConcurrentWrites` | covered | 显式并发写入测试 |
-| Log file permissions are restricted to `0600` on Unix | P0 | `TestFileHandler_FilePermissionsRestricted`, check in `TestFileHandler_SizeRotation` | covered | `SPEC.md` 要求 |
+| Log file permissions are restricted to `0600` on Unix | P0 | `TestFileHandler_FilePermissionsRestricted`, check in `filerotate.TestWriter_SizeRotation` | covered | `SPEC.md` 要求 |
 | Size-based rotation creates backups and a fresh active file | P1 | `filerotate.TestWriter_SizeRotation` | covered | 活跃文件权限必须保持受限 |
+| Rotation failure cooldown (persistent failure stays bounded) | P1 | `filerotate.TestWriter_RotationFailureCooldown` | covered | 0.1.0-40：冷却窗内跳过重试 |
+| Residual compression skips when `.gz` exists | P2 | `filerotate.TestCompressResidual_SkipsWhenGzExists` | covered | 0.1.0-40：守卫经 root.Stat |
 | Backup retention by count | P1 | `filerotate.TestWriter_MaxBackups` | covered | |
 | Gzip compression of rotated logs | P1 | `filerotate.TestWriter_Compress`, `filerotate.TestCompressResidual` | covered | 使用临时文件后 rename |
 | Close is idempotent | P0 | `TestFileHandler_Close` | covered | 适用于所有 closeable handler |
 | Writes after close do not panic | P0 | `TestFileHandler_Close` | covered | 适用于所有 closeable handler |
 | Sampling initial and thereafter behavior | P1 | `TestWithSampling_BasicSampling`, `TestWithSampling_WarnSampled`, `TestWithSampling_WindowReset` | covered | |
-| Sampling preserves error and audit records | P0 | `TestWithSampling_AuditAlwaysRecorded` | covered | SPEC 要求 |
+| Sampling preserves error and audit records | P0 | `TestWithSampling_AuditAlwaysRecorded`, `TestAuditBand_SamplingExemptsBand` | covered | SPEC 要求；0.1.0-40 起豁免边界为审计波段 |
 | Async handler drains queued records on close | P1 | `TestAsyncHandler_Close` | covered | Close 是持久化边界 |
 | Async drops on full buffer without blocking | P0 | `TestAsyncHandler_DropOnFull` | covered | 不能无限阻塞 |
 | Async close is idempotent | P0 | `TestAsyncHandler_Close` | covered | |
-| Async ignores writes after close | P0 | `TestAsyncHandler_Close` | covered | Close 后不 panic |
+| Writes after close return error and count as dropped | P0 | `database.TestHandler_HandleAfterClosedReturnsError`, async group 路径（handler_async_test.go），syslog/mbta 关闭后写入测试 | covered | 0.1.0-26 统一契约；File 侧写入失败经 `Dropped()` 计数 |
 | Multi handler isolates failures and panics | P0 | `TestSafeMultiHandler_PanicRecovery` | covered | 子 handler 失败不影响其他输出 |
 | Multi handler does not cause data races | P0 | `TestSafeMultiHandler_AllEnabled` (with race detector) | covered | `-race` 验证 |
-| Syslog RFC formatting | P2 | `TestSyslogHandler_WithAttrs`, `TestSyslogHandler_GroupPrefix` | covered | |
-| Syslog UTF-8 sanitization and truncation | P0 | `TestSafeMessageForLog`, `TestCleanHostname` | covered | 避免 invalid UTF-8 |
+| Syslog RFC formatting | P2 | `TestSyslogHandler_*`（RFC3164/RFC5424 表驱动）、`TestHandler_JSONInMessage_PromotesAuditFields` | covered | 0.1.0-40：JSON-in-message 提升审计字段、预算保 envelope |
+| Syslog UTF-8 sanitization and truncation | P0 | `TestSafeMessageForLog`, `TestCleanHostname`, `TestEscapeSDValue_UnicodeLineBreaks` | covered | 避免 invalid UTF-8；SD-PARAM 与 MSG 同一行终止集合 |
+| Syslog JSON payload budget keeps the envelope | P0 | `TestTruncateJSONPayload_KeepsEnvelope`, `TestTruncateJSONPayload_EscapeSafe` | covered | 0.1.0-40 取代事后文本切割 |
 | Database table name validation | P0 | config tests in `config_test.go` | covered | 防止 SQL 注入 |
 | Database close flushes queued records | P1 | `TestCloseAll_*` (indirect) | covered | |
 | Database concurrent close/write safety | P0 | `TestSafeMultiHandler_*` (multi wrapper) | covered | 不能 panic |
 | Sensitive DSN masking | P0 | config sanitizer tests in `config_test.go` | covered | 不泄露密码 |
-| Nil error handler does not panic | P0 | `TestErrorHandler_NilSilent` | covered | |
+| Signing-key masking in `database.Config` JSON | P0 | `database.TestConfig_MarshalJSONMasksSigner` | covered | 0.1.0-40：signer 不经 JSON 泄漏 |
+| Data-exception batches bisect instead of retrying | P1 | `database.TestFlush_PoisonIsolationSalvagesBatch` | covered | 0.1.0-40：毒丸定位，好记录成批获救 |
+| NUL-free JSON for jsonb columns | P0 | `database.TestRecordToDBEntry_FieldsFreeOfNulEscape` | covered | 0.1.0-40：叶子净化 + marshal 兜底 |
+| User ErrorHandler panic containment | P0 | `handlerkit.TestReportError_ContainsCallbackPanic` | covered | 0.1.0-40：上报入口统一恢复 |
+| Re-entrant ErrorHandler does not deadlock | P0 | `TestFileHandler_ReentrantErrorHandlerNoDeadlock` (unix) | covered | 0.1.0-40：错误回调异步派发 |
+| Nil error handler does not panic | P0 | `TestErrorHandler_NilSilent` | covered |
+| Construction failure closes already-built handlers | P1 | `TestNew_FailureClosesBuiltHandlers` | covered | 0.1.0-40：fd/连接池不再泄漏 |
+| Decorator construction failures propagate from `New` | P0 | `TestNew_DecoratorFailurePropagates`, `TestNew_NilDecoratorArgsRejected` | covered | 0.1.0-40：静默降级退役 |
+| Plane `Enabled` consults the audit plane | P1 | `TestPlaneRouter_EnabledConsultsAuditPlane` | covered | 0.1.0-40 |
+| Plane presets survive late plane markers | P2 | `TestPlane_PresetSurvivesLatePlaneMarker` | covered | 0.1.0-40 |
+| OTLP handler resolves LogValuer before emit | P0 | `otlp.TestHandler_ResolvesLogValuer` | covered | 0.1.0-40：脱敏 LogValuer 不再泄漏 |
 | Non-finite floats produce valid JSON | P0 | `TestFileHandler_JSONFormat_NonFiniteFloats` | covered | NaN/Inf 处理 |
 
 ## Priority Definitions

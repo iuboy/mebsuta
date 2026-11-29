@@ -162,8 +162,10 @@ func compressResidual(root *os.Root, logPath string, compress bool, wg *sync.Wai
 		if compress {
 			fullPath := name
 			// 若 .gz 已存在则跳过——避免重复 New 调用
-			//（如崩溃重启后）造成重复压缩。
-			if _, err := os.Stat(fullPath + ".gz"); err == nil {
+			//（如崩溃重启后）造成重复压缩。必须经 root 查询：裸
+			// os.Stat 按进程当前目录解析相对名，守卫从不命中，
+			// 残留文件曾被重复压缩并覆盖已有的 .gz（0.1.0-40）。
+			if _, err := root.Stat(fullPath + ".gz"); err == nil {
 				continue
 			}
 			toCompress = append(toCompress, fullPath)

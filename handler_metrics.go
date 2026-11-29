@@ -114,17 +114,6 @@ func NewMetricsHandler(inner slog.Handler, m HandlerMetrics, handlerName string)
 	}, nil
 }
 
-// WithMetrics 是 NewMetricsHandler 的兼容薄包装（0.1.0-26 起）：
-// 参数缺失时经默认错误链上报并原样返回 inner。新代码用 New*。
-func WithMetrics(inner slog.Handler, m HandlerMetrics, handlerName string) slog.Handler {
-	h, err := NewMetricsHandler(inner, m, handlerName)
-	if err != nil {
-		handlerkit.ReportError(DefaultErrorHandler(), &HandlerError{Component: "metrics", Operation: "init", Err: err})
-		return inner
-	}
-	return h
-}
-
 // Enabled 实现 slog.Handler。
 func (h *MetricsHandler) Enabled(ctx context.Context, level slog.Level) bool {
 	return h.inner.Enabled(ctx, level)
