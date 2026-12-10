@@ -110,22 +110,19 @@ func TestHandler_BatchRetryExhaustion(t *testing.T) {
 	defer cleanup()
 
 	var (
-		reported atomic.Int64
-		lastErr  atomic.Pointer[error]
-		// lostSeen 等待"丢失报告"这一明确信号：0.1.0-44 起重试失败与
-		// 丢失报告均异步派发，"计数到达 N"与"最后一条已存入"之间存在
-		// 观察窗口（Add 与 Store 交错），最后一条可能是重试错误。
-		lostSeen atomic.Bool
+		mu      sync.Mutex
+		reports []string
 	)
 
-	// 换上错误处理器以捕获调用。
+	// 换上错误处理器以捕获调用。0.1.0-45：重试报告与丢失报告均异步派发
+	// （0.1.0-44 的 ReportAsync），goroutine 执行顺序无保证——CI 实测
+	// "丢失报告是最后一条"不成立（丢失报告先于 attempt-3 报告执行时，
+	// 最后一条不含 records lost）。断言改为存在性：报告集合中出现
+	// "records lost"，对乱序免疫。
 	h.SetErrorHandler(func(he *mebsuta.HandlerError) {
-		reported.Add(1)
-		e := he.Err
-		lastErr.Store(&e)
-		if strings.Contains(e.Error(), "records lost") {
-			lostSeen.Store(true)
-		}
+		mu.Lock()
+		reports = append(reports, he.Err.Error())
+		mu.Unlock()
 	})
 
 	// 写入一条记录，让批次 goroutine 有东西可 flush。
@@ -134,15 +131,11 @@ func TestHandler_BatchRetryExhaustion(t *testing.T) {
 
 	// 等待丢失报告落地（3 次重试 × 1ms 延迟之后）。
 	require.Eventually(t, func() bool {
-		return lostSeen.Load()
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Contains(strings.Join(reports, "\n"), "records lost")
 	}, 2*time.Second, 50*time.Millisecond,
-		"error handler should receive all retry errors plus the final loss report; got %d", reported.Load())
-
-	// 验证错误消息提到重试耗尽后记录丢失（丢失报告是最后一条）。
-	errPtr := lastErr.Load()
-	require.NotNil(t, errPtr, "last error should not be nil")
-	require.Contains(t, (*errPtr).Error(), "records lost",
-		"error should mention records lost after retry exhaustion")
+		"error handler must receive a report naming the records lost after retry exhaustion")
 }
 
 // TestHandler_ErrorHandlerCallback 验证错误处理器收到
