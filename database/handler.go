@@ -43,11 +43,24 @@ const (
 	// ——与 SPEC "Close 有界"相悖（0.1.0-41）。预算耗尽后尚未判定的
 	// 片段整体按丢弃处理并明确上报原因。
 	defaultIsolateBudget = 30 * time.Second
+
+	// defaultCloseDrainBudget 是 Close 排空的总预算（0.1.0-44）。积压
+	// 至多 BatchSize*10 条、每批最坏 finalFlushRetries×finalFlushTimeout
+	// + RetryDelay，黑洞数据库曾把无上界的 wg.Wait 拖住分钟级（RetryDelay
+	// 上限时约 15 分钟），与 SPEC「Close 有界」相悖。预算覆盖多批健康
+	// 刷盘；超过它视为故障，取消并按丢弃记账——60s 与 syslog 的
+	// closeDrainTimeout（10s）/mbta 的 CloseTimeout（5s）同一防御层级，
+	// 但 database 的批次刷盘本身就有 30s 量级的最坏耗时，取更宽的值。
+	defaultCloseDrainBudget = 60 * time.Second
 )
 
 // isolateBudget 是当前生效的隔离预算。var 是为了让安全测试能缩小它；
 // 生产恒为 defaultIsolateBudget，不暴露配置面。
 var isolateBudget = defaultIsolateBudget
+
+// closeDrainBudget 是当前生效的 Close 排空预算。var 是为了让安全测试
+// 能缩小它；生产恒为 defaultCloseDrainBudget，不暴露配置面。
+var closeDrainBudget = defaultCloseDrainBudget
 
 // shouldReportDrop 判断当前是否应上报丢弃：每秒至多一次（队列的
 // RateGate）。签名跳过等队列外上报沿用同一限流节奏——计数由各自
@@ -211,14 +224,22 @@ func (h *Handler) WithGroup(name string) slog.Handler {
 // channel（幂等）。channel 关闭通知 run() 以存活的
 // context 排空并刷出剩余记录；cancel() 最后调用。若最终
 // flush 永久丢失了批次，该错误从 Close 返回而非凭空消失。
+//
+// 0.1.0-44：排空有总预算（closeDrainBudget）——积压 10 批、每批
+// 最坏 3×finalFlushTimeout + RetryDelay，黑洞数据库曾把 Close 拖住
+// 分钟级（RetryDelay 上限时约 15 分钟），与 SPEC「Close 有界」相悖。
+// 预算耗尽即取消生命周期 context：在途批次经 flushWithRetry 的取消
+// 分支按丢弃记账，剩余积压在排空结束后按 NoteDrop 记账——记录要么
+// 送达、要么计入 Dropped() 并上报。
 func (h *Handler) Close() error {
 	if !h.closed.CompareAndSwap(false, true) {
 		// 幂等但非即时：等待赢得 CAS 的那个 Close 完成其
 		// 排空+刷盘。每个调用方都必须得到相同的完成
 		// 契约——“Close 返回时，缓冲记录已持久化”——
 		// 而不只是赢得竞争的那一个；第二个 Close 提前返回
-		// 会让调用方在最终 flush 落库前就读库。
-		h.wg.Wait()
+		// 会让调用方在最终 flush 落库前就读库。0.1.0-44 起等待
+		// 有界（与赢家的同一预算），预算耗尽时记录已按丢弃记账。
+		h.waitDrain()
 		return nil
 	}
 	// 零值 Handler（未经 NewHandler 构造）的关闭安全面（U5）：queue/
@@ -232,9 +253,22 @@ func (h *Handler) Close() error {
 	if h.scanStop != nil {
 		close(h.scanStop)
 	}
-	h.wg.Wait()
+	h.waitDrain()
 	if h.cancel != nil {
 		h.cancel()
+	}
+
+	// 预算耗尽被取消后仍未被 worker 取走的记录：按丢弃记账（0.1.0-44）。
+	// 正常路径 worker 在退出前已把关闭的 channel 消费干净，Len() 为 0；
+	// worker 卡死时 Len() 为近似值（排队中的 NoteDrop 可能低估）。
+	if h.queue != nil {
+		if remaining := h.queue.Len(); remaining > 0 {
+			h.queue.NoteDrop(int64(remaining), &mebsuta.HandlerError{
+				Component: "database", Operation: "close",
+				Err:     fmt.Errorf("close drain budget (%v) exhausted: %d buffered records dropped", closeDrainBudget, remaining),
+				Records: remaining,
+			})
+		}
 	}
 
 	h.flushMu.Lock()
@@ -256,6 +290,31 @@ func (h *Handler) Close() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// waitDrain 有界等待全部 worker（run + relay 扫描器）退出。预算耗尽时
+// 取消生命周期 context：flushWithRetry 的取消分支会把在途批次按丢弃
+// 记账并返回，run 随即经队列关闭退出。宽限期兜住已越过取消点的收尾
+// （最终 flush 的错误落账）——syslog/mbta 的 Close 同款两段形态。
+func (h *Handler) waitDrain() {
+	drained := make(chan struct{})
+	go func() {
+		h.wg.Wait()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+		return
+	case <-time.After(closeDrainBudget):
+	}
+	if h.cancel != nil {
+		h.cancel()
+	}
+	select {
+	case <-drained:
+	case <-time.After(finalFlushTimeout):
+		// 宽限上界：越过取消点的收尾在此之后自行完成，不再拖住调用方。
+	}
 }
 
 func (h *Handler) run(batchSize int, batchInterval, retryDelay time.Duration) {
@@ -368,7 +427,10 @@ func (h *Handler) flushWithRetry(batch []dbLogEntry, retryDelay time.Duration) e
 			h.relayBatch(h.ctx, batch)
 			return nil
 		}
-		h.errorHandler.Report(&mebsuta.HandlerError{Component: "database", Operation: "batch", Err: batchAttemptError(i+1, dbErr)})
+		// 异步派发（0.1.0-44）：本函数运行在 run worker 上，同步回调若
+		// 重入 Close 会以 wg.Wait 等待本 worker 自死锁——与 Queue.NoteDrop
+		// 的 0.1.0-24 教训同一口径（ReportAsync）。
+		h.errorHandler.ReportAsync(&mebsuta.HandlerError{Component: "database", Operation: "batch", Err: batchAttemptError(i+1, dbErr)})
 		if isDataException(dbErr) {
 			return dbErr
 		}
@@ -427,9 +489,11 @@ func (h *Handler) dropIsolationRemainder(batch []dbLogEntry, cause error) error 
 	// 记账走 NoteDrop,但上报不经丢弃限频:预算耗尽是一次隔离至多一条
 	// 的批级汇总事件,而同一次隔离里的逐条毒丸报告会先消费闸门额度——
 	// 限频之下这条"丢了多少条好记录"的汇总曾被静默吞掉（race 下
-	// 实测）。批级失败直接上报,与 flush 重试失败的上报口径一致。
+	// 实测）。批级失败直接上报,与 flush 重试失败的上报口径一致；
+	// 异步派发（0.1.0-44）——本路径运行在 run worker 上，同步回调
+	// 重入 Close 会自死锁。
 	h.queue.NoteDrop(int64(len(batch)), nil)
-	h.errorHandler.Report(&mebsuta.HandlerError{Component: "database", Operation: "batch", Err: err, Records: len(batch)})
+	h.errorHandler.ReportAsync(&mebsuta.HandlerError{Component: "database", Operation: "batch", Err: err, Records: len(batch)})
 	return err
 }
 
@@ -678,6 +742,11 @@ func (*Handler) SelfBuffered() {}
 // （队列内丢弃 + NoteDrop 的队列外丢弃同一计数），它是
 // mebsuta.AsyncDropped 在 database 侧的对应物。
 func (h *Handler) Dropped() int64 {
+	// 零值 Handler（未经 NewHandler/initQueue 构造）返回 0 而非 panic
+	// （U5，0.1.0-44 补齐——与 async 的零值 Dropped 同口径）。
+	if h.queue == nil {
+		return 0
+	}
 	return h.queue.Dropped()
 }
 

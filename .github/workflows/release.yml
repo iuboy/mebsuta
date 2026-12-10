@@ -43,6 +43,8 @@ jobs:
       - run: go test -race -count=1 ./...
       - run: go vet ./...
       - run: test -z "$(gofmt -s -l .)"
+      # 与 go-checks.yml 同一钉版（发布门对齐主 CI，0.1.0-44）。
+      - run: go install honnef.co/go/tools/cmd/staticcheck@2026.2.2 && staticcheck ./...
       - run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - name: Validate Go module path
         run: |
@@ -59,6 +61,7 @@ jobs:
     if: always()
     env:
       TAG_NAME: ${{ github.ref_name }}
+      GUARD_RESULT: ${{ needs.guard.result }}
       GO_RESULT: ${{ needs.go.result }}
     steps:
       - name: Report release status
@@ -70,13 +73,20 @@ jobs:
             go/v*|v*) echo "| go | yes | $GO_RESULT |" >> "$GITHUB_STEP_SUMMARY" ;;
             *) echo "| go | no | skipped |" >> "$GITHUB_STEP_SUMMARY" ;;
           esac
-      - name: Fail if any triggered job failed
+      - name: Fail if any gate did not pass
         run: |
           case "$TAG_NAME" in
             go/v*|v*)
-              if [ "$GO_RESULT" = 'skipped' ]; then
-                echo "::warning::go release job was skipped (tag may not match go filter)"
-              elif [ "$GO_RESULT" != 'success' ]; then
+              # 0.1.0-44：guard 校验失败会让 go job 被 skip——skipped 在
+              # 此前只告警不失败，而 github-release 仅看 status 的结果，
+              # guard 拦下的非法标签（旧世系 v0.8.0、任何 go/v*）仍会
+              # 走到 gh release create。guard 未 success 即失败，发布链
+              # 的失败传播就此闭合。
+              if [ "$GUARD_RESULT" != 'success' ]; then
+                echo "::error::tag guard did not pass (result: $GUARD_RESULT)"
+                exit 1
+              fi
+              if [ "$GO_RESULT" != 'success' ]; then
                 echo "::error::go release job failed (result: $GO_RESULT)"
                 exit 1
               fi
@@ -88,8 +98,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
-    needs: status
-    if: needs.status.result == 'success'
+    needs: [guard, status]
+    if: needs.status.result == 'success' && needs.guard.result == 'success'
     env:
       TAG_NAME: ${{ github.ref_name }}
     steps:
@@ -105,9 +115,11 @@ jobs:
           # 空(0.1.0-43 修复)。先剥前缀取版本号,再兼容旧世系的
           # v 前缀标题;两者皆取不到则显式失败,不发空说明的 Release。
           VER="$(echo "$TAG" | sed -E 's/^(go\/)?v//')"
-          NOTES=$(awk -v ver="## [$VER" 'index($0, ver) == 1 {flag=1} flag && /^## \[/ && index($0, ver) != 1 {exit} flag {print}' CHANGELOG.md)
+          # 行尾 ] 精确匹配（0.1.0-44）：裸前缀 "## [0.1.0-4" 会先命中
+          # "## [0.1.0-40]"，个位 rev 重推时取错小节。
+          NOTES=$(awk -v ver="## [$VER]" 'index($0, ver) == 1 {flag=1} flag && /^## \[/ && index($0, ver) != 1 {exit} flag {print}' CHANGELOG.md)
           if [ -z "$NOTES" ]; then
-            NOTES=$(awk -v ver="## [$TAG" 'index($0, ver) == 1 {flag=1} flag && /^## \[/ && index($0, ver) != 1 {exit} flag {print}' CHANGELOG.md)
+            NOTES=$(awk -v ver="## [$TAG]" 'index($0, ver) == 1 {flag=1} flag && /^## \[/ && index($0, ver) != 1 {exit} flag {print}' CHANGELOG.md)
           fi
           if [ -z "$NOTES" ]; then
             echo "::error::no CHANGELOG section found for $TAG (looked for '## [$VER]' and '## [$TAG]') — 定版 CHANGELOG 后再打标签" >&2

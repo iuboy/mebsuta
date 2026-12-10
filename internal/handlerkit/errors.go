@@ -87,6 +87,15 @@ func (s *ErrorSlot) Load() ErrorHandler {
 // Report 经槽位当前的 ErrorHandler 上报 he(当前值为 nil 时丢弃)。
 func (s *ErrorSlot) Report(he *HandlerError) { ReportError(s.Load(), he) }
 
+// ReportAsync 在独立 goroutine 中经槽位当前的 ErrorHandler 上报 he。
+// 后台 worker（async 的 run、database 的 flush/扫描器、mbta 的
+// sendBatch）一律用它：同步调用曾让重入宿主 Close 的用户 ErrorHandler
+// 以 wg.Wait 等待报告所在的 worker 而自死锁——worker 在回调栈内、
+// Close 的 wg.Wait 在等它退出（0.1.0-24 的教训；0.1.0-44 收口到槽位，
+// 与 Queue.NoteDrop 的异步投递同一口径）。调用方自行限频（RateGate），
+// goroutine 生命周期 = 回调自身，无泄漏面。
+func (s *ErrorSlot) ReportAsync(he *HandlerError) { go s.Report(he) }
+
 // DefaultReportInterval 是 RateGate 零值使用的默认放行间隔:上报风暴
 // 的限流粒度与既有各 handler 的"每秒至多一次"语义一致。
 const DefaultReportInterval = int64(time.Second)

@@ -240,6 +240,12 @@ func (h *Handler) Enabled(_ context.Context, level slog.Level) bool {
 
 // Handle 实现 slog.Handler。
 func (h *Handler) Handle(_ context.Context, r slog.Record) error {
+	// 零值 Handler（U5）：未经 NewHandler 构造时 queue 全部缺席——
+	// 统一在入口返回未初始化错误（0.1.0-44 补齐，与 syslog/database
+	// 的零值防护同口径）。
+	if h.queue == nil {
+		return fmt.Errorf("mebsuta/mbta: handler not initialized (use NewHandler)")
+	}
 	if h.closing.Load() {
 		// 关闭后的写入与 async handler 同契约返回 error 并计数
 		// (0.1.0-26 统一:此前返回 nil,调用方无从感知丢失)。
@@ -364,7 +370,11 @@ func (h *Handler) WithGroup(name string) slog.Handler {
 func (*Handler) SelfBuffered() {}
 
 func (h *Handler) reportErr(op string, err error) {
-	h.errorHandler.Report(&mebsuta.HandlerError{Component: "mbta", Operation: op, Err: err})
+	// 异步派发（0.1.0-44）：调用方横跨 sendBatch 的重试循环（run
+	// worker）、mbta-go 的串行 result worker 与 Close 自身——同步回调
+	// 重入 Close 会以 wg.Wait 等待报告所在的 worker 自死锁（与
+	// Queue.NoteDrop 的 0.1.0-24 教训同一口径）。
+	h.errorHandler.ReportAsync(&mebsuta.HandlerError{Component: "mbta", Operation: op, Err: err})
 }
 
 // SetErrorHandler 在运行时更新错误处理器。它实现
@@ -372,8 +382,12 @@ func (h *Handler) reportErr(op string, err error) {
 // handler；此前 SilentErrorHandler 与自定义钩子静默地
 // 从未到达 mbta，其错误总是打到 stderr。
 // Dropped 返回因缓冲满（或 Close 有界排空期间）而丢弃的
-// 记录总数——供 mebsuta.DroppedCounter 探针使用。
+// 记录总数——供 mebsuta.DroppedCounter 探针使用。零值 Handler
+// （未经 NewHandler 构造）返回 0 而非 panic（U5，0.1.0-44 补齐）。
 func (h *Handler) Dropped() int64 {
+	if h.queue == nil {
+		return 0
+	}
 	return h.queue.Dropped()
 }
 
@@ -769,7 +783,9 @@ func flattenAttr(out map[string]any, prefix string, attr slog.Attr, depth int, s
 		}
 		// 空组名是"匿名层"：子键沿用当前前缀（与 attrutil.FlattenAttr
 		// 同一语义，0.1.0-43 对齐——此前空组名与非空前缀组合曾产出
-		// "prefix." 尾点前缀）。
+		// "prefix." 尾点前缀）。0.1.0-44：组内的内联空组不再被整体
+		// 跳过——匿名层递归展开，空键叶子由下方清洁丢弃并计数
+		//（此前 slog.Group("", ...) 的子属性曾连同自身一起消失）。
 		childPrefix := prefix
 		if attr.Key != "" {
 			childPrefix = attr.Key
@@ -778,11 +794,6 @@ func flattenAttr(out map[string]any, prefix string, attr slog.Attr, depth int, s
 			}
 		}
 		for _, a := range v.Group() {
-			if a.Key == "" {
-				// 拼接前跳过，组下的空子键才不会产生
-				// "prefix." 这类尾点键。
-				continue
-			}
 			flattenAttr(out, childPrefix, a, depth+1, stats)
 		}
 		return

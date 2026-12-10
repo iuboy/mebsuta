@@ -105,7 +105,12 @@ func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
 	// 渲染为 slog 数值形式 "ERROR+4"（B7）。
 	rec.SetSeverity(log.Severity(mebsuta.SeverityNumber(r.Level)))
 	rec.SetSeverityText(mebsuta.LevelName(r.Level))
-	rec.SetBody(attribute.StringValue(r.Message))
+	// 消息体清洗（0.1.0-44）：Go 字符串可携带任意字节，proto 对 proto3
+	// string 强制 UTF-8 校验——一条含非法 UTF-8 的消息曾让整个
+	// ExportLogsServiceRequest 编码失败，同批无辜记录一并丢失（端到端
+	// 复现），且 Handle 恒返回 nil、无任何观测路径。database 路径的
+	// 同类缺陷已在 0.1.0-40 以 SanitizeText 修复（U3）。
+	rec.SetBody(attribute.StringValue(textutil.SanitizeText(r.Message)))
 	rec.AddAttributes(h.convert(r)...)
 	h.logger.Emit(ctx, rec)
 	return nil
@@ -121,15 +126,43 @@ func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	next.attrs = make([]slog.Attr, 0, len(h.attrs)+len(attrs))
 	next.attrs = append(next.attrs, h.attrs...)
 	for _, a := range attrs {
-		// 把当前 group 前缀固化进存储键；convert() 不再给预置属性
-		// 追加前缀。
-		key := a.Key
-		if h.groups != "" {
-			key = h.groups + "." + key
-		}
-		next.attrs = append(next.attrs, slog.Attr{Key: key, Value: a.Value})
+		// 预置属性同样经匿名组展开与空键清洁（0.1.0-44，与记录属性
+		// 路径的 toOTelAttrs 同一语义）：空键组是匿名层——子键沿用
+		// 当前 group 前缀；空键叶子按 slog 官方语义丢弃（否则产生
+		// "g." 尾点键）。
+		next.attrs = appendStoredAttrs(next.attrs, h.groups, a)
 	}
 	return &next
+}
+
+// appendStoredAttrs 把一个 WithAttrs 属性展开进存储切片：先解析
+// LogValuer（组形态的 LogValuer 需展开后才能看到 KindGroup），空键组是
+// 匿名层——子键沿用当前前缀递归展开；空键叶子丢弃；其余把当前 group
+// 前缀固化进存储键（convert() 不再给预置属性追加前缀）。
+func appendStoredAttrs(dst []slog.Attr, groups string, a slog.Attr) []slog.Attr {
+	a.Value = a.Value.Resolve()
+	if a.Value.Kind() == slog.KindGroup {
+		child := groups
+		if a.Key != "" {
+			child = joinKey(groups, a.Key)
+		}
+		for _, m := range a.Value.Group() {
+			dst = appendStoredAttrs(dst, child, m)
+		}
+		return dst
+	}
+	if a.Key == "" {
+		return dst
+	}
+	return append(dst, slog.Attr{Key: joinKey(groups, a.Key), Value: a.Value})
+}
+
+// joinKey 在前缀非空时以点号拼接，避免 "prefix." 尾点键。
+func joinKey(prefix, key string) string {
+	if prefix == "" {
+		return key
+	}
+	return prefix + "." + key
 }
 
 // WithGroup 实现 slog.Handler。
@@ -164,25 +197,42 @@ func (h *Handler) convert(r slog.Record) []attribute.KeyValue {
 }
 
 // toOTelAttrs 把带 group 前缀的一个 slog 属性转换为零个或多个 OTel
-// 属性。KindGroup 值递归扁平化为点分键；空 group 消失——与 slog 的
-// JSON handler 行为一致。
+// 属性。KindGroup 值递归扁平化为点分键；空键组是匿名层——子键沿用当前
+// 前缀（与 slog 官方 handler 及 attrutil 0.1.0-43 的语义一致）；空键叶子
+// 在拼前缀之前丢弃——prefix 非空而 key 为空时曾产出 "g..a"（双点）与
+// "g."（尾点）畸形键（实验复现）。
 func toOTelAttrs(prefix string, a slog.Attr) []attribute.KeyValue {
 	if a.Equal(slog.Attr{}) {
 		return nil
 	}
-	key := a.Key
-	if prefix != "" {
-		key = prefix + "." + key
+	// 先解析 LogValuer（0.1.0-44）：解析为组值的 LogValuer 此前落到
+	// toOTelValue 的字符串化回退，嵌套结构退化为 "[inner=iv n=7]" 形态
+	// 的字符串属性——与 JSON 侧的展平（gv.inner=iv）不一致。
+	a.Value = a.Value.Resolve()
+	if a.Value.Kind() == slog.KindLogValuer { // 自引用的 LogValuer：不再展开
+		return []attribute.KeyValue{{
+			Key:   attribute.Key(joinKey(prefix, a.Key)),
+			Value: attribute.StringValue("<logvaluer>"),
+		}}
 	}
 	if a.Value.Kind() == slog.KindGroup {
+		child := prefix
+		if a.Key != "" {
+			child = joinKey(prefix, a.Key)
+		}
 		var out []attribute.KeyValue
 		for _, m := range a.Value.Group() {
-			out = append(out, toOTelAttrs(key, m)...)
+			out = append(out, toOTelAttrs(child, m)...)
 		}
 		return out
 	}
+	if a.Key == "" {
+		// 空键叶子按清洁丢弃——在拼接前缀之前——使非空前缀与空键的
+		// 组合不会产生 "prefix." 带尾点的键（与 attrutil 同语义）。
+		return nil
+	}
 	return []attribute.KeyValue{{
-		Key:   attribute.Key(key),
+		Key:   attribute.Key(joinKey(prefix, a.Key)),
 		Value: toOTelValue(a.Value),
 	}}
 }
@@ -213,7 +263,7 @@ func toOTelValue(v slog.Value) attribute.Value {
 	}
 	switch v.Kind() {
 	case slog.KindString:
-		return attribute.StringValue(v.String())
+		return attribute.StringValue(textutil.SanitizeText(v.String()))
 	case slog.KindInt64:
 		return attribute.Int64Value(v.Int64())
 	case slog.KindUint64:
@@ -232,13 +282,19 @@ func toOTelValue(v slog.Value) attribute.Value {
 		return attribute.Int64Value(v.Duration().Nanoseconds())
 	case slog.KindAny:
 		if err, ok := v.Any().(error); ok {
-			return attribute.StringValue(err.Error())
+			return attribute.StringValue(textutil.SanitizeText(err.Error()))
 		}
 		if b, ok := v.Any().([]byte); ok {
-			return attribute.StringValue(string(b))
+			// []byte 按 UTF-8 字符串呈现（有意与 JSON/database 契约的
+			// base64 不同——OTel 侧保留原始字节的可读性）。清洗后proto
+			// 的 UTF-8 校验不再整批拒收（0.1.0-44：一条含非法 UTF-8 的
+			// []byte 属性曾让同批全部记录导出失败，实验复现）。
+			return attribute.StringValue(textutil.SanitizeText(string(b)))
 		}
 		fallthrough
 	default: // map、切片等复合载荷：OTel 无对应种类，字符串化保留信息
-		return attribute.StringValue(textutil.SafeFormat(v.Any()))
+		// SafeFormat 会原样写入载荷内的字符串字节——清洗兜底保证
+		// 复合路径同样满足 proto 的 UTF-8 校验。
+		return attribute.StringValue(textutil.SanitizeText(textutil.SafeFormat(v.Any())))
 	}
 }

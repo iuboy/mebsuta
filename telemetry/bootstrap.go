@@ -30,9 +30,16 @@ import (
 
 // Telemetry 持有已启动信号的 OTel SDK provider 及其生命周期。近似零值
 // （无 provider）即未配置后端时返回的 no-op 模式；所有方法在其上均安全。
-// 并发安全：Shutdown 与 Enabled 可并发调用。
+// 并发安全：Shutdown 与 Enabled 可并发调用——并发的第二个 Shutdown 在
+// shutdownMu 上等待胜者完成后按其最终状态返回（0.1.0-44：此前两个并发
+// Shutdown 都可能越过 Enabled 检查同时进入 provider 关停，sdkmetric 的
+// 二次 Shutdown 返回 ErrReaderShutdown 而非 nil，违背"后续调用返回 nil"
+// 契约——实验复现）。
 type Telemetry struct {
 	shutdownTimeout time.Duration
+	// shutdownMu 串行化 Shutdown 全过程（三个 SDK 的 Shutdown 都是
+	// once-only，并发重入依赖本互斥收敛为单次执行）。
+	shutdownMu sync.Mutex
 	// signals 为原子字段：Shutdown 写入 None，而 Enabled 与并发的
 	// Shutdown 可能读取它（第五轮审计 P3 发现——普通字段在并发
 	// Shutdown 下是数据竞争，-race 当时未检出，因为没有测试覆盖该形态）。
@@ -132,6 +139,19 @@ func Start(ctx context.Context, cfg Config) (*Telemetry, error) {
 		// TLS；显式 http:// 端点搭配 TLS 凭据的情况已被 Validate 拒绝。
 		if tlsConf != nil && !strings.Contains(cfg.Endpoint, "://") {
 			insecure = false
+		}
+		// InsecureSkipVerify 告警（0.1.0-44）：tls.go 的注释承诺"各 handler
+		// 会在启用时经错误链告警"——telemetry 是唯一不告警的网络面，
+		// 本行兑现承诺（syslog/mbta 同款措辞）。
+		if cfg.TLS != nil && cfg.TLS.InsecureSkipVerify {
+			warn := cfg.OTelErrorHandler
+			if warn == nil {
+				warn = mebsuta.DefaultErrorHandler()
+			}
+			warn(&mebsuta.HandlerError{
+				Component: "telemetry", Operation: "init",
+				Err: fmt.Errorf("TLS certificate verification is disabled (InsecureSkipVerify=true) — connection is vulnerable to man-in-the-middle attacks"),
+			})
 		}
 	}
 	res := buildResource(cfg)
@@ -354,37 +374,55 @@ func (t *Telemetry) LoggerProvider() log.LoggerProvider {
 
 // Shutdown 在配置的超时内冲刷并释放所有已启动的 provider。对 no-op
 // Telemetry 安全，且可重复调用；后续调用返回 nil。
+//
+// 0.1.0-44：每个 provider 独享一份 shutdownTimeout 预算（顺序执行，
+// 总时长上界 3×shutdownTimeout）——此前三个 provider 共享单份预算，
+// 先关停的耗尽预算曾让后续 provider 收到已过期的 ctx：SDK 在每个
+// processor 前检查 ctx 直接返回、不再冲刷，批处理 goroutine 与缓冲
+// 数据永久滞留（实验复现：logs 耗尽 5s 预算后，trace 的 batchSpanProcessor
+// goroutine 存活 3 秒以上），且 Enabled 置 false 后重试返回 nil，失败
+// 被掩盖。为此各预算的父 ctx 经 context.WithoutCancel 剥离调用方的
+// deadline/cancel——过期的 ctx 一旦到达 provider 即触发同一滞留；
+// 总时长由 3×shutdownTimeout 界定，不受调用方 ctx 约束。
+//
+// 关停失败（如最后的冲刷失败）时错误如实返回，但信号位照常清除：三个
+// SDK 的 Shutdown 都是 once-only，失败只说明"没能全部送达"，内部批处理
+// goroutine 已退出、provider 不再可用——保持 Enabled==true 会邀请调用方
+// 往已关停的管线里继续写；重试经 Enabled 门返回 nil（失败已在首次调用
+// 如实上报，不被掩盖）。
 func (t *Telemetry) Shutdown(ctx context.Context) error {
-	if t == nil || !t.Enabled() {
+	if t == nil {
 		return nil
 	}
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, t.shutdownTimeout)
-		defer cancel()
+	t.shutdownMu.Lock()
+	defer t.shutdownMu.Unlock()
+	if !t.Enabled() {
+		return nil
 	}
 	// 先日志、再指标、最后 trace：相互关联的记录一起冲刷，而 span——
 	// 关联的目标——最后落盘。
+	parent := context.WithoutCancel(ctx)
 	var errs []error
 	if t.lp != nil {
-		if err := t.lp.Shutdown(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("telemetry: logs shutdown: %w", err))
+		if err := shutdownProvider(parent, t.shutdownTimeout, t.lp.Shutdown, "logs"); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	if t.mp != nil {
-		if err := t.mp.Shutdown(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("telemetry: metrics shutdown: %w", err))
+		if err := shutdownProvider(parent, t.shutdownTimeout, t.mp.Shutdown, "metrics"); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	if t.tp != nil {
-		if err := t.tp.Shutdown(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("telemetry: traces shutdown: %w", err))
+		if err := shutdownProvider(parent, t.shutdownTimeout, t.tp.Shutdown, "traces"); err != nil {
+			errs = append(errs, err)
+		} else {
+			// 本包安装的 TracerProvider 已随本次关停退出全局：清除覆盖
+			// 告警的跟踪基准。"Shutdown 旧引导 → Start 新引导"的正常代次
+			// 轮换此前会被误报为覆盖（lastInstalledTP 仍指向已关停的旧
+			// provider）。
+			lastInstalledTP.CompareAndSwap(t.tp, nil)
 		}
-		// 本包安装的 TracerProvider 已随本次关停退出全局：清除覆盖
-		// 告警的跟踪基准。"Shutdown 旧引导 → Start 新引导"的正常代次
-		// 轮换此前会被误报为覆盖（lastInstalledTP 仍指向已关停的旧
-		// provider）。
-		lastInstalledTP.CompareAndSwap(t.tp, nil)
 	}
 	t.signals.Store(uint32(None))
 	// 自有的数据库会话最后关闭：上面的 provider 关闭过程已把最后的
@@ -395,6 +433,18 @@ func (t *Telemetry) Shutdown(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// shutdownProvider 以独立预算关停单个 provider。预算从 parent（已剥离
+// 调用方 deadline/cancel）派生——共享单份预算时，先关停的耗尽预算曾让
+// 后续 provider 收到已过期的 ctx 而被 SDK 直接放弃（见 Shutdown 文档）。
+func shutdownProvider(parent context.Context, budget time.Duration, shutdown func(context.Context) error, name string) error {
+	ctx, cancel := context.WithTimeout(parent, budget)
+	defer cancel()
+	if err := shutdown(ctx); err != nil {
+		return fmt.Errorf("telemetry: %s shutdown: %w", name, err)
+	}
+	return nil
 }
 
 // shutdownStarted 回滚 Start 失败前已创建的 provider，使失败的 Start

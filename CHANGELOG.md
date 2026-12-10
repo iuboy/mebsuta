@@ -12,6 +12,144 @@
 版本号已被占用即视为重复：rev 向后延续至下一个未占用值，已发布版本号永不
 重用或覆盖。
 
+## [0.1.0-44] - 2026-12-10
+
+全量审查修复：3 个 P1（async group 回归、OTLP 整批丢失、发布门禁失效）、
+10 个 P2 与若干 P3 收口。每项均有复现程序或代码推理证据，14 项新回归
+（`regression_044_test.go` × 9 包）钉住。
+
+### Fixed — P1
+
+- **async 视图丢失 group 前缀**（0.1.0-43 回归，实验复现）：
+  `WithGroup(g).With(...)` 视图上的**记录属性**全部丢失 `g.` 前缀
+  （`g.k` 输出为 `k`）——0.1.0-43 只修了三段链 a→attrs→b，
+  `asyncAttrsHandler.Handle` 硬编码空 group 使最简单的两段形态漏网。
+- **OTLP 非法 UTF-8 整批静默丢失**（实验复现）：proto3 string 强制
+  UTF-8 校验，一条含非法 UTF-8 的记录（消息体/字符串属性/[]byte 属性）
+  让整个 `ExportLogsServiceRequest` 编码失败，同批无辜记录一并丢失，
+  且 `Handle` 恒返回 nil、无任何观测路径——database 路径同类缺陷已于
+  0.1.0-40 修复（U3），本路径是同一缺陷的未修再现。消息体、字符串、
+  []byte、error 与 SafeFormat 复合回退五处统一经 `textutil.SanitizeText`
+  清洗；空键/内联空组的键形变（`g..a`/`g.`）与组值 LogValuer 的字符串化
+  一并对齐 attrutil 语义。
+- **发布门禁失效**（release.yml）：tag 格式 guard 失败使 go job 被
+  skip，status 对 skipped 只告警不失败，github-release 仅看 status——
+  guard 拦下的非法标签（旧世系 `v0.8.0`、任何 `go/v*`）仍会在零测试下
+  创建 GitHub Release。status 把 guard 非 success 视为失败，
+  github-release 追加 `needs.guard.result == 'success'`。
+
+### Fixed — P2
+
+- **ErrorHandler 重入 Close 死锁**（async/database/mbta，实验复现）：
+  后台 worker 同步调用用户回调，回调里重入 `Close`/`CloseAll` 即以
+  `wg.Wait` 等待回调所在的 worker 自身——两边互等，永久挂死（syslog 在
+  0.1.0-24 为同一场景加了宽限上界，这三处没有）。新增
+  `handlerkit.ErrorSlot.ReportAsync`：async 的 process 上报、database 的
+  flush 重试/隔离预算/relay 标记/扫描上报、mbta 的 reportErr 全部异步
+  派发（与 `Queue.NoteDrop` 同一口径）。
+- **filerotate OnError panic 击杀进程**（实验复现，退出码 2）：Write 的
+  异步派发 goroutine 与压缩 goroutine 在无恢复的调用栈里执行 OnError，
+  回调 panic 直接杀死进程。`reportError` 补 recover + stderr 兜底（与
+  `handlerkit.ReportError` 同一纪律）。
+- **filerotate 恢复失败永久关闭**（实验复现）：`recoverOpen` 失败曾置
+  closed——权限恢复后的每一次写入都静默返回 `os.ErrClosed`，不计
+  `FailedWrites()` 也不上报（1000 次写入全败、观测面全绿）。现在冷却窗
+  过后由 Write 重试恢复、条件恢复后写入自动续上；失败窗口内的写入计入
+  `FailedWrites()` 并限频上报。修复涉及 Write 顶部既有的 `file == nil`
+  静默早退分支。
+- **丢弃观测遮蔽**（0.1.0-43 扩大，实验复现）：MetricsHandler 只跟踪
+  一个 DroppedCounter 且取"最后被遍历到的"——0.1.0-43 让 stdout/file 也
+  实现该接口后，多输出拓扑下缓冲型 handler 的丢弃在 Prometheus 上恒为
+  0（图 `Dropped()`=7、指标 0）。改为聚合链上全部计数器；
+  `errStopWalk` 同步修正为整图终止——此前它只跳过本子树，"找到即停"
+  在 fanout 下不成立。
+- **JSON 预算被审计字段绕过**（实验复现）：预算兜底循环只砍消息，
+  长 actor/event_type 曾让 AUDIT 行无视 MaxRecordBytes（600 字节 actor +
+  256 预算产出 733 字节的行），且消息被砍到空也换不回合规。actor →
+  event_type 依序收缩（根包 JSON 与 syslog JSON-in-message 同款）。
+- **telemetry Shutdown 共享预算**（实验复现）：三个 provider 共享单份
+  超时，先关停的耗尽预算后后续 provider 收到过期 ctx——SDK 在每个
+  processor 前直接返回、不再冲刷，批处理 goroutine 与缓冲数据永久滞留，
+  重试返回假 nil。改为每 provider 独享 `ShutdownTimeout` 预算（父 ctx 经
+  `context.WithoutCancel` 剥离调用方 deadline——过期 ctx 到达 provider
+  即触发同一滞留；总时长上界 3×ShutdownTimeout）；并发 Shutdown 经
+  互斥收敛（此前第二个并发调用拿到 `ErrReaderShutdown` 而非 nil）。
+  关停失败照常清除信号位：SDK Shutdown 是 once-only，失败只说明"没能
+  全部送达"，保持 `Enabled()==true` 会邀请调用方往已关停的管线里继续写。
+- **prombridge 仪器名被拒**（实验复现）：prometheus 允许 `:`（recording
+  rule 产物如 `jobs:done:total`）与前导 `_`，OTel 仪器名不允许——这类
+  family 每轮创建仪器都失败，永久无法导出且 `Skipped()` 不体现。新增
+  `otelInstrumentName` 确定性映射（非法字符 → `_`，首字符非字母前置
+  `x_`）；缓存键仍是原始 family 名，查表不受映射影响。
+- **database Close 无界排空**：积压 10 批 × 每批最坏
+  3×10s + RetryDelay，黑洞数据库曾把 Close 拖住分钟级（RetryDelay 上限
+  时约 15 分钟），与 SPEC「Close 有界」相悖。新增 60s 总预算（测试可
+  注入），耗尽即取消：在途批次经既有取消分支记账，剩余积压按 NoteDrop
+  记账。
+- **relay 数字精度**：`jsonAttrs` 的 float64 解码让超出 2^53 的整数静默
+  失真（`9007199254740993` → `…992`，round-trip 检查察觉不到）——雪花
+  ID、金额分片正是日志属性常见值。改 `json.Number` 解码：int64 范围内
+  精确恢复 Int64、超出者以十进制文本保留、真小数保持 Float64（与签名
+  路径 canonicalFields 同一手法）。
+
+### Changed — 校验收紧与行为对齐（默认破坏性）
+
+- **telemetry**：裸 `host:port` 端点形态校验（0.1.0-44 后续轮）——
+  含空白/多冒号/空端口的畸形值此前穿过 Validate 与 Start，问题推迟到
+  首次导出失败（实验复现）；合法形态为纯主机名、`host:port`
+  （端口 1-65535）与 IPv6 字面量。**telemetry**：未知 `Signals` 位拒绝（此前零 provider 启动却
+  `Enabled()==true`，实验复现）；裸 host:port + TLS 凭据下的认证头放行
+  （升级为 TLS 后凭据随加密线路发送——此前被以"随明文线路发送"为由
+  拒绝，错误消息与事实矛盾，实验复现）；`MetricExportInterval` 负值
+  拒绝（此前被静默跳过回落 SDK 默认，与 `BatchLogInterval` 的负值拒绝
+  不一致，实验复现）。
+- **database**：`MaxRecordBytes` 增加 128 下限（`[1, 128)` 拒绝）——
+  预算容不下截断标记时消息会被截到空；字段注释从"计入 Dropped"对齐为
+  实际的 `Truncated()`（0.1.0-40 的遗留漂移）。
+- **mbta**：组内内联空组递归展开（与 attrutil/syslog 0.1.0-43 对齐——
+  此前 `slog.Group("", ...)` 的子属性整组消失）；零值 Handler 的
+  `Handle`/`Dropped` 防护（syslog 的 `Dropped`、database 的 `Dropped`
+  同步补齐——同类入口此前已有防护，三处漏网）。
+- **mebsutatest**：`CaptureHandler` 按 slog 契约解析 LogValuer（未解析
+  值让 `AssertHasAttr` 必然失败）、`WithGroup("")` 返回接收者（直连
+  组合曾产出 `.g`/`.k` 带点键）。
+- **SafeFormat**：零容量容器不再登记地址——Go 的零容量分配共享
+  `runtime.zerobase`，两个空切片/空 map 曾被误判为环（实测
+  `{A:[] B:<cycle>}`，syslog SD-PARAM 输出因此出现误导性证据）。
+- **examples/syslog**：`panic(syslogH.Close())` 对齐 database 示例的 H6
+  形态（原写法丢弃 err，Close 成功时 panic(nil)）。
+- **prombridge**：仪器创建失败的数据点计入 `Skipped()`（防御性；
+  映射碰撞经实测为 SDK 去重合并，非失败）。
+- **telemetry**：启用 `InsecureSkipVerify` 时经错误链告警——兑现
+  tls.go 的既有承诺（此前 telemetry 是唯一不告警的网络面）。
+- **AsyncHandler.Flush**：与 Close 并发时不再返回假超时——Closing()
+  检查与 flushCh 发送之间的窗口由 Close 的排空契约覆盖（两处超时分支
+  在 Closing 为真时返回 nil）。
+- **发布链路收口（后续轮）**：release.yml 的 go job 补 staticcheck
+  （对齐主 CI 钉版 2026.2.2）；CHANGELOG 小节提取加行尾 `]` 精确匹配
+  （个位 rev 重推时的前缀误匹配）；ci.yml paths filter 补 `scripts/**`
+  （与 dev.yml 对称）；go-checks.yml 集成 job 加 openGauss service
+  （database 侧三个 openGauss 集成测试此前在 CI 恒 skip——decision 11
+  到此撤销）；scripts/test.sh 的 `set -e` 与 "fmt 失败仍跑 coverage"
+  注释矛盾修复。
+- **文档**：SPEC 的 NUL 措辞对齐 0.1.0-43 的 U+FFFD 替换并补 OTLP 侧
+  清洗声明；SECURITY.md 的扫描频率声明与 workflow 事实对齐（gosec/
+  gitleaks 仅每周 security-scan，非每次 CI）；VERSIONING/README 声明
+  可安装版本 = git 标签存在的版本（29 个未打标 rev 的定位到此明确，
+  不回溯补打历史标签）；TESTING.md 对齐 CI 事实（govulncheck 钉版、
+  覆盖率非 CI 面、`dialOrFail` 已删、合并前清单补 staticcheck）；
+  STYLE.md 规则 15 与 `regression_<rev>_test.go` 既成约定对齐；
+  BENCHMARKS.md 全表按二进制直跑重测刷新（allocs 变化注明来源）。
+
+### Tests
+
+- 18 项新回归（含后续轮的 Flush 竞态、裸端点校验、InsecureSkipVerify
+  告警）（`regression_044_test.go`，覆盖根包/filerotate/database/
+  mbta/otlp/prombridge/telemetry/mebsutatest/syslog/textutil），含
+  `rotateFailCooldown`/`closeDrainBudget` 两个测试注入缝。
+- 既有测试对齐：database 的 3 处同步上报断言改轮询（上报异步派发后
+  存在观察窗口），filerotate 恢复测试的权限清理。
+
 ## [0.1.0-43] - 2026-11-29
 
 ### Fixed — P0 进程安全

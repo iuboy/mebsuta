@@ -251,6 +251,12 @@ const defaultAsyncFlushTimeout = 5 * time.Second
 //
 // 与 syslog 的 Flush 同语义：排空"已入队"的记录，flush 期间并发
 // 入队的记录不保证包含。
+//
+// 0.1.0-44：与 Close 并发时不再返回假超时——Closing() 检查与 flushCh
+// 发送之间存在窗口，Close 可在其间接管；且 run 在 flushCh 与已关闭的
+// channel 之间随机选中后者退出，done 永不被关闭。Close 的契约保证
+// 此前接受的记录全部刷写（或计入 Dropped）后才返回，两个超时分支在
+// Closing() 为真时如实返回 nil。
 func (h *AsyncHandler) Flush(timeout time.Duration) error {
 	if h.queue == nil || h.queue.Closing() {
 		return nil
@@ -262,12 +268,18 @@ func (h *AsyncHandler) Flush(timeout time.Duration) error {
 	select {
 	case h.flushCh <- done:
 	case <-time.After(timeout):
+		if h.queue.Closing() {
+			return nil // Close 已接管排空：等待其完成契约，而非报假超时
+		}
 		return fmt.Errorf("mebsuta/async: flush timeout")
 	}
 	select {
 	case <-done:
 		return nil
 	case <-time.After(timeout):
+		if h.queue.Closing() {
+			return nil // run 可能在 flushCh 与 !ok 之间选中后者退出
+		}
 		return fmt.Errorf("mebsuta/async: flush timeout")
 	}
 }
@@ -326,7 +338,11 @@ func (h *AsyncHandler) processRecord(ar asyncRecord, r slog.Record) {
 		return
 	}
 	if total := h.shouldReportProcessError(); total > 0 {
-		h.errorHandler.Report(&HandlerError{
+		// 异步派发（0.1.0-44）：回调在独立 goroutine 运行——重入
+		// CloseAll 的用户 ErrorHandler 曾以 wg.Wait 等待本 worker 而
+		// 自死锁（实验复现；与 Queue.NoteDrop 的 0.1.0-24 教训同一
+		// 口径）。限频已保证至多每秒一次，goroutine 开销可忽略。
+		h.errorHandler.ReportAsync(&HandlerError{
 			Component: "async",
 			Operation: "process",
 			Err:       fmt.Errorf("%v (total process errors: %d)", err, total),
@@ -371,7 +387,13 @@ func (h *asyncAttrsHandler) Handle(ctx context.Context, r slog.Record) error {
 	// 克隆而非修改调用方的记录（slog 契约）。fanout 路径可能让多个
 	// handler 共享同一条记录；对原始记录 AddAttrs 会把预设属性泄漏
 	// 给兄弟 handler。
-	grouped := handlerkit.RecordWithGroupAttrs(r, "", h.attrs)
+	//
+	// 记录属性按本视图的 group 路径加前缀（0.1.0-44）：h.attrs 在构造
+	// 时已由 MergeAttrs 按 h.group 加过前缀，这里只需补记录属性——
+	// 此前硬编码空 group，WithGroup(g).With(...) 视图上的记录属性
+	// 全部丢失 g. 前缀（实验复现：g.k 曾输出为 k；0.1.0-43 只修了
+	// 三段链 a→attrs→b，最简单的两段形态反而漏了）。
+	grouped := handlerkit.RecordWithGroupAttrs(r, h.group, h.attrs)
 	return h.AsyncHandler.Handle(ctx, grouped)
 }
 

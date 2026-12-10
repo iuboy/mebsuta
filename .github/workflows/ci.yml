@@ -29,6 +29,7 @@ jobs:
               - '**/*.go'
               - 'go.mod'
               - 'go.sum'
+              - 'scripts/**'
               - '.github/workflows/go-checks.yml'
 
   # 检查集（test/vet/gofmt/staticcheck/vulncheck/integration）收敛在

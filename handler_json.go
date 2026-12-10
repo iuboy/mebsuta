@@ -292,6 +292,25 @@ func (h *contractJSONHandler) Handle(_ context.Context, r slog.Record) error {
 			}
 			entry.Message = textutil.TruncateUTF8(entry.Message, len(entry.Message)/2)
 		}
+		// 审计契约字段同受预算约束（0.1.0-44）：兜底此前只砍消息，长
+		// actor/event_type 曾让 AUDIT 行无视 MaxRecordBytes（实验复现：
+		// 600 字节 actor + 256 预算产出 733 字节的行），且消息被砍到空
+		// 也换不回合规。收缩顺序 actor → event_type；截断标记已在
+		// attributes 内呈现，消费方可据此识别字段被裁剪的记录。
+		for entry.Actor != "" && je.buf.Len() > h.maxBytes {
+			entry.Actor = textutil.TruncateUTF8(entry.Actor, len(entry.Actor)/2)
+			je.buf.Reset()
+			if err := je.enc.Encode(entry); err != nil {
+				return err // 不可达：全部字段均为可编码值
+			}
+		}
+		for entry.EventType != "" && je.buf.Len() > h.maxBytes {
+			entry.EventType = textutil.TruncateUTF8(entry.EventType, len(entry.EventType)/2)
+			je.buf.Reset()
+			if err := je.enc.Encode(entry); err != nil {
+				return err // 不可达：全部字段均为可编码值
+			}
+		}
 	}
 
 	h.mu.Lock()

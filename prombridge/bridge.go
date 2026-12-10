@@ -4,7 +4,9 @@
 // 即可接上 OTLP 通路。
 //
 // 保真度限制（有意为之）：counter 与 gauge 精确映射——counter 按
-// 单调累计值的每次轮询增量（delta），gauge 按最后写入胜出记录。
+// 单调累计值的每次轮询增量（delta），gauge 按最后写入胜出记录。指标名
+// 经确定性映射进 OTel 仪器名（otelInstrumentName：prometheus 允许的
+// ':' 与前导 '_' 是 OTel 不接受的，映射保证这类 family 可导出）。
 // histogram 与 summary 被跳过：OTel metric API 无法通过 Add/Record
 // 忠实表达预聚合的桶计数，而合成回放的近似会破坏分布。histogram/
 // summary 需要原生 OTel 插桩；本桥是 counter/gauge 存量资产的迁移路径。
@@ -181,9 +183,15 @@ func (b *Bridge) pollOnce(ctx context.Context) {
 				b.mu.Unlock()
 				if !ok {
 					var err error
-					ctr, err = b.meter().Float64Counter(mf.GetName())
+					ctr, err = b.meter().Float64Counter(otelInstrumentName(mf.GetName()))
 					if err != nil {
 						b.report(fmt.Errorf("prombridge: counter %s: %w", mf.GetName(), err))
+						// 仪器创建失败的数据点计入 Skipped（0.1.0-44）：
+						// 映射之后该路径理论上不可达（防御性），但一旦发生
+						// 必须进入健康面而非只有限频上报。
+						b.mu.Lock()
+						b.skipped[mf.GetName()] += len(mf.GetMetric())
+						b.mu.Unlock()
 						continue
 					}
 					b.mu.Lock()
@@ -204,9 +212,13 @@ func (b *Bridge) pollOnce(ctx context.Context) {
 				b.mu.Unlock()
 				if !ok {
 					var err error
-					g, err = b.meter().Float64Gauge(mf.GetName())
+					g, err = b.meter().Float64Gauge(otelInstrumentName(mf.GetName()))
 					if err != nil {
 						b.report(fmt.Errorf("prombridge: gauge %s: %w", mf.GetName(), err))
+						// 同 counter：创建失败计入 Skipped（防御性，0.1.0-44）。
+						b.mu.Lock()
+						b.skipped[mf.GetName()] += len(mf.GetMetric())
+						b.mu.Unlock()
 						continue
 					}
 					b.mu.Lock()
@@ -246,6 +258,42 @@ func (b *Bridge) meter() metric.Meter {
 	return b.mp.Meter("github.com/iuboy/mebsuta/prombridge")
 }
 
+// otelInstrumentName 把 prometheus 指标名映射为 OTel 仪器名（0.1.0-44）。
+// OTel 仪器名只接受 [A-Za-z0-9_.-/] 且首字符必须是字母，而 prometheus
+// 文法允许 ':'（recording rule 产物如 jobs:done:total 极常见）与前导
+// '_'——这类 family 此前让 Float64Counter/Float64Gauge 每轮都失败，
+// 永久无法导出且 Skipped() 不体现（实验复现）。映射是确定性的：非法
+// 字符替换为 '_'，首字符非字母前置 "x_"；映射后仅剩 ASCII，按字节截断
+// 安全。映射碰撞（"jobs:done" 与 "jobs_done"）经 SDK 去重合并为同一
+// 仪器（实测返回同一实例、无错误）——两族数据合并投递，属可接受的
+// 退化而非失败。last/counters/gauges 的缓存键仍是原始 family 名，
+// 查表不受映射影响。
+func otelInstrumentName(name string) string {
+	out := []rune(name)
+	for i, r := range out {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
+			r == '_', r == '.', r == '-', r == '/':
+		default:
+			out[i] = '_'
+		}
+	}
+	s := string(out)
+	if s == "" || !isInstrumentNameStart(s[0]) {
+		s = "x_" + s
+	}
+	if len(s) > 255 {
+		s = s[:255]
+	}
+	return s
+}
+
+// isInstrumentNameStart 报告 c 是否可作为 OTel 仪器名的首字符（必须为
+// 字母）。
+func isInstrumentNameStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
 // labelAttrs 把 prometheus 标签对转换为 OTel 属性。
 func labelAttrs(labels []*dto.LabelPair) []attribute.KeyValue {
 	if len(labels) == 0 {
@@ -271,8 +319,9 @@ func fingerprint(name string, m *dto.Metric) string {
 	return name + "{" + strings.Join(parts, ",") + "}"
 }
 
-// Skipped 按 family 名报告有多少 histogram/summary 数据点未被桥接——
-// 这是面向接入方的诚实健康面。
+// Skipped 按 family 名报告有多少数据点未被桥接——histogram/summary
+// （有意跳过，见包文档）与仪器创建失败（防御性，0.1.0-44）都进入本
+// 健康面。
 func (b *Bridge) Skipped() map[string]int {
 	b.mu.Lock()
 	defer b.mu.Unlock()

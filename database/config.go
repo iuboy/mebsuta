@@ -44,6 +44,12 @@ const (
 	// 延迟会成倍放大最坏刷盘时间，并让 Close 的排空
 	// 每次重试都拖那么久。
 	MaxRetryDelay = 30 * time.Second
+
+	// minRecordBytes 是 MaxRecordBytes 的下限（0.1.0-44）：预算必须
+	// 容得下 truncatedFieldsJSON 标记本身与时间戳/级别等 envelope，
+	// 否则截断会把消息截到空——与根包 Stdout/FileConfig 的同一
+	// 下限（128 字节）取齐。
+	minRecordBytes = 128
 )
 
 // Config 保存 database 日志输出的配置。
@@ -65,13 +71,15 @@ type Config struct {
 	//（消息长度 + fields JSON 长度）。超过限制的记录保留
 	// 消息——UTF-8 安全截断到放得下——但丢失
 	// fields：fields 列被替换为
-	// {"mebsuta_truncated":true} 标记，丢失计入
-	// Handler.Dropped 并经限频丢弃报告上报。
+	// {"mebsuta_truncated":true} 标记，降级计入
+	// Handler.Truncated（不计入 Dropped——降级可见但非丢失，
+	// 0.1.0-40 起分列）并经限频报告上报。
 	//
 	// 没有该上界，积压（BatchSize*10 条无界大小）可因单条
 	// 超大属性膨胀到数百 GB 常驻内存。0 → DefaultMaxRecordBytes；
-	// 负值与超过 MaxRecordBytesCap 的值被 Validate 拒绝
-	//（0.1.0-40 起钳制改为 fail-fast）。
+	// 负值、[1, minRecordBytes) 与超过 MaxRecordBytesCap 的值被
+	// Validate 拒绝（0.1.0-40 起钳制改为 fail-fast；0.1.0-44 补下限
+	// ——小于标记 JSON 自身长度的预算会把消息截到空）。
 	MaxRecordBytes int
 	// ErrorTimeout 限制 Error 及以上级别的记录在积压 channel
 	// 满时阻塞调用方 goroutine 的时长，超过即丢弃
@@ -157,11 +165,15 @@ func (c Config) Validate() (Config, error) {
 		return Config{}, &mebsuta.ConfigError{Field: "RetryDelay", Msg: fmt.Sprintf("retry delay %v exceeds maximum %v", c.RetryDelay, MaxRetryDelay)}
 	}
 	// 0.1.0-40：负值从"静默取默认"改为拒绝；超上限从钳制改为拒绝。
+	// 0.1.0-44：[1, minRecordBytes) 一并拒绝——预算容不下截断标记
+	// 时消息会被截到空，那是静默的记录损毁而非降级。
 	if c.MaxRecordBytes < 0 {
 		return Config{}, &mebsuta.ConfigError{Field: "MaxRecordBytes", Msg: "must be >= 0 (0 selects the default)"}
 	}
 	if c.MaxRecordBytes == 0 {
 		c.MaxRecordBytes = DefaultMaxRecordBytes
+	} else if c.MaxRecordBytes < minRecordBytes {
+		return Config{}, &mebsuta.ConfigError{Field: "MaxRecordBytes", Msg: fmt.Sprintf("must be 0 (default) or >= %d (the truncation marker alone needs that much), got %d", minRecordBytes, c.MaxRecordBytes)}
 	} else if c.MaxRecordBytes > MaxRecordBytesCap {
 		return Config{}, &mebsuta.ConfigError{Field: "MaxRecordBytes", Msg: fmt.Sprintf("max record bytes %d exceeds maximum %d", c.MaxRecordBytes, MaxRecordBytesCap)}
 	}

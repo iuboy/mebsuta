@@ -33,55 +33,48 @@ type DroppedCounter interface {
 	Dropped() int64
 }
 
-// droppedNone 是链中不存在 DroppedCounter 时存储的哨兵，
-// 使探测遍历每个 handler 实例至多执行一次。
-type droppedNone struct{}
-
-func (droppedNone) Dropped() int64 { return 0 }
-
-// findDroppedCounter 沿 handler 图查找首个 DroppedCounter,经
-// walkHandlers 统一口径(unwrap 链 + fanout 展开),找到即停。
-func findDroppedCounter(h slog.Handler) DroppedCounter {
-	var dc DroppedCounter
+// findDroppedCounters 收集 handler 图内全部 DroppedCounter（0.1.0-44 起
+// 不再取首个——0.1.0-43 让 stdout/file 也实现了 DroppedCounter 后，多输出
+// 拓扑下"谁先被遍历到"取决于选项顺序，缓冲型 handler 的丢弃曾被无关的
+// stdout 写失败计数遮蔽（实验复现：同一图 Dropped()=7 而 Prometheus 上
+// 为 0）。经 walkHandlers 统一口径（unwrap 链 + fanout 展开 + 稳定 id
+// 去重）。第三方 handler 无稳定身份，同一实例若在图内出现两次会被计两
+// 次——内置 handler 不受影响。
+func findDroppedCounters(h slog.Handler) []DroppedCounter {
+	var out []DroppedCounter
 	_ = walkHandlers(h, func(x slog.Handler) error {
 		if d, ok := x.(DroppedCounter); ok {
-			dc = d
-			return errStopWalk
+			out = append(out, d)
 		}
 		return nil
 	})
-	return dc
+	return out
 }
 
-// dropTracker 跨 WithAttrs/WithGroup 克隆共享丢弃记账：counter 惰性
-// 解析内层链的 DroppedCounter（探测遍历经统一 walk），last 是已上报
+// dropTracker 跨 WithAttrs/WithGroup 克隆共享丢弃记账：counters 惰性
+// 解析内层链的全部 DroppedCounter（探测遍历经统一 walk），last 是已上报
 // 的累计丢弃数。克隆若各自持 last，每个派生 logger 的首次 Handle
 // 都会把内层累计丢弃数整体重报一遍——按请求派生 logger
 // （With/WithGroup）正是丢弃洪峰的高发场景，重复上报会在洪峰期把
 // 指标放大数倍。
 type dropTracker struct {
-	counter atomic.Value // DroppedCounter 或 droppedNone；惰性解析
-	last    atomic.Int64
+	counters atomic.Value // []DroppedCounter；惰性解析（空切片 = 链上无计数器）
+	last     atomic.Int64
 }
 
-// resolve 返回内层链的 DroppedCounter（不存在时为 droppedNone 哨兵），
+// resolve 返回内层链的全部 DroppedCounter（不存在时为空切片），
 // 每个 tracker 实例至多执行一次探测遍历。并发首次解析经
 // CompareAndSwap 收敛：落败者读到的与胜者存入的是同一次确定性
 // walk 的结果。
-func (t *dropTracker) resolve(inner slog.Handler) DroppedCounter {
-	if v := t.counter.Load(); v != nil {
-		return v.(DroppedCounter)
+func (t *dropTracker) resolve(inner slog.Handler) []DroppedCounter {
+	if v := t.counters.Load(); v != nil {
+		return v.([]DroppedCounter)
 	}
-	var dc DroppedCounter
-	if found := findDroppedCounter(inner); found != nil {
-		dc = found
-	} else {
-		dc = droppedNone{}
+	found := findDroppedCounters(inner)
+	if t.counters.CompareAndSwap(nil, found) {
+		return found
 	}
-	if t.counter.CompareAndSwap(nil, dc) {
-		return dc
-	}
-	return t.counter.Load().(DroppedCounter)
+	return t.counters.Load().([]DroppedCounter)
 }
 
 // MetricsHandler 是一个 slog.Handler 装饰器，经 HandlerMetrics 接口
@@ -133,10 +126,13 @@ func (h *MetricsHandler) metricsSafe(op string, fn func()) {
 	fn()
 }
 
-// reportDropped 呈现内层链的丢弃记录增量。
+// reportDropped 呈现内层链的丢弃记录增量。增量按链上全部计数器的总和
+// 计算（0.1.0-44 起不再只跟踪一个）。
 func (h *MetricsHandler) reportDropped() {
-	dc := h.drops.resolve(h.inner)
-	cur := dc.Dropped()
+	cur := int64(0)
+	for _, dc := range h.drops.resolve(h.inner) {
+		cur += dc.Dropped()
+	}
 	for {
 		last := h.drops.last.Load()
 		if cur <= last {

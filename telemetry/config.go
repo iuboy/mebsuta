@@ -37,7 +37,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -191,6 +193,14 @@ func (c Config) Validate() (Config, error) {
 	if c.SamplingRate == 0 {
 		c.SamplingRate = 1
 	}
+	// 未知信号位拒绝（0.1.0-44）：Signals=8 这类越界位此前穿透
+	// Validate——三个信号块都不命中，零 provider 启动却 Enabled()==true，
+	// 以 Enabled 做门控的接入方得到 no-op 信号却被判定为已启用
+	//（实验复现）。Signals 是三位位掩码，合法值集即 None/Traces/
+	// Metrics/Logs 的任意组合。
+	if c.Signals&^All != 0 {
+		return Config{}, &mebsuta.ConfigError{Field: "Signals", Msg: fmt.Sprintf("未知信号位：%d（合法值集为 Traces(%d)|Metrics(%d)|Logs(%d) 的组合，当前值 %d=%s）", c.Signals, Traces, Metrics, Logs, c.Signals, c.Signals)}
+	}
 	if c.Signals == None {
 		c.Signals = All
 	}
@@ -199,6 +209,13 @@ func (c Config) Validate() (Config, error) {
 	}
 	if c.BatchLogInterval < 0 {
 		return Config{}, &mebsuta.ConfigError{Field: "BatchLogInterval", Msg: fmt.Sprintf("%v 超出合法域 (>= 0，0 = SDK 缺省)", c.BatchLogInterval)}
+	}
+	// 负值拒绝（0.1.0-44）：MetricExportInterval 此前被 bootstrap 的
+	// `> 0` 守卫静默跳过、回落 SDK 默认 60s——同一类"负 duration"在
+	// BatchLogInterval 处报错、在这里静默取默认，两种命运违反 Validate
+	// 自述的"拒绝会静默劣化的取值"原则（实验复现）。
+	if c.MetricExportInterval < 0 {
+		return Config{}, &mebsuta.ConfigError{Field: "MetricExportInterval", Msg: fmt.Sprintf("%v 超出合法域 (>= 0，0 = SDK 缺省)", c.MetricExportInterval)}
 	}
 	return c, nil
 }
@@ -210,14 +227,23 @@ func (c Config) tlsActive() bool {
 
 // validateHeaders 校验 Headers(F4):非法头名到导出时才失败,违反
 // fail-fast——键必须为合法 RFC 7230 token;携带认证头(Authorization/
-// Proxy-Authorization/未加密敏感性)且端点为明文(http:// 或裸
-// host:port)时拒绝——凭据随明文线路发送。
+// Proxy-Authorization)且端点为明文时拒绝——凭据随明文线路发送。
+//
+// 0.1.0-44：明文判定计入 TLS 凭据升级——裸 host:port + 任一 TLS 字段
+// 在 bootstrap 里升级为 TLS 连接（docs/TLS.md），认证头实际随 TLS 线路
+// 发送；此前这样的组合被以"随明文线路发送"为由拒绝，错误消息与事实
+// 矛盾且合法配置无法通过（实验复现）。http:// + TLS 凭据的矛盾组合
+// 已在 validateTLS 拒绝，不会走到这里。
 func (c Config) validateHeaders() error {
 	plaintext := false
 	if c.Endpoint != "" {
 		lower := strings.ToLower(c.Endpoint)
 		switch {
 		case strings.HasPrefix(lower, "https://"):
+			// TLS 由 scheme 决定。
+		case c.tlsActive():
+			// 裸 host:port + TLS 凭据 → 升级为 TLS（bootstrap 的
+			// insecure=false 路径）；认证头随 TLS 线路发送。
 		case strings.HasPrefix(lower, "http://"):
 			plaintext = true
 		default:
@@ -318,12 +344,16 @@ func (c Config) MarshalJSON() ([]byte, error) {
 // 的 (host, insecure) 二元组：
 //
 //   - 裸 "host:port" 按明文 HTTP 处理（文档所述的局域网默认），
-//     原样返回且 insecure=true；
+//     原样返回且 insecure=true；形态经 validateBareEndpoint 校验
+//     （0.1.0-44：畸形值此前穿透 Validate，导出期才失败）；
 //   - 显式 scheme 必须是 http 或 https，且 host 必须存在；
 //   - path、query 与 fragment 被丢弃——exporter 总是 POST 到其规范默认的
 //     /v1/<signal> 路径。
 func canonicalEndpoint(raw string) (host string, insecure bool, err error) {
 	if !strings.Contains(raw, "://") {
+		if err := validateBareEndpoint(raw); err != nil {
+			return "", false, err
+		}
 		return raw, true, nil
 	}
 	u, err := url.Parse(raw)
@@ -341,4 +371,33 @@ func canonicalEndpoint(raw string) (host string, insecure bool, err error) {
 	default:
 		return "", false, fmt.Errorf("telemetry: Endpoint %q: unsupported scheme %q (want http or https)", raw, u.Scheme)
 	}
+}
+
+// validateBareEndpoint 校验不含 scheme 的端点形态（0.1.0-44）：合法值
+// 为纯主机名（exporter 回落 OTLP 默认端口）、"host:port"（端口 1-65535）
+// 与 IPv6 字面量 "[::1]:4318"。畸形值（含空白、多冒号、空端口）此前
+// 穿过 Validate 与 Start，问题推迟到首次导出失败（实验复现）。
+func validateBareEndpoint(raw string) error {
+	if raw == "" {
+		// Database-only 配置（Endpoint 为空 + Database 非空）是合法形态，
+		// canonicalEndpoint 会以空串到达这里。
+		return nil
+	}
+	if strings.ContainsAny(raw, " \t") {
+		return fmt.Errorf("telemetry: bare Endpoint %q: whitespace is not allowed", raw)
+	}
+	if !strings.Contains(raw, ":") {
+		return nil // 纯主机名
+	}
+	host, port, err := net.SplitHostPort(raw)
+	if err != nil {
+		return fmt.Errorf("telemetry: parse bare Endpoint %q: %w", raw, err)
+	}
+	if host == "" {
+		return fmt.Errorf("telemetry: bare Endpoint %q: missing host", raw)
+	}
+	if p, perr := strconv.Atoi(port); perr != nil || p < 1 || p > 65535 {
+		return fmt.Errorf("telemetry: bare Endpoint %q: invalid port %q", raw, port)
+	}
+	return nil
 }

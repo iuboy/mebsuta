@@ -345,8 +345,12 @@ func (h *Handler) WithGroup(name string) slog.Handler {
 // handler（仅包内的 setErrorhandler 从其他
 // 包无法触达）。
 // Dropped 返回因缓冲满（或 Close 有界排空期间）而丢弃的
-// 记录总数——供 mebsuta.DroppedCounter 探针使用。
+// 记录总数——供 mebsuta.DroppedCounter 探针使用。零值 Handler
+// （未经 NewHandler 构造）返回 0 而非 panic（U5，0.1.0-44 补齐）。
 func (h *Handler) Dropped() int64 {
+	if h.queue == nil {
+		return 0
+	}
 	return h.queue.Dropped()
 }
 
@@ -728,13 +732,29 @@ func truncateJSONPayload(logData map[string]any, maxBytes int) []byte {
 			return data
 		}
 		if msg == "" {
-			// envelope 固定开销远小于 syslog 的 4KiB 帧预算，
-			// 消息清空后必然放得下——此分支为防御性兜底。
-			data, _ := json.Marshal(logData)
-			return data
+			break
 		}
 		msg = textutil.TruncateUTF8(msg, len(msg)/2)
 		logData["message"] = msg
+	}
+	// 消息清空后仍超限：审计契约字段同规则收缩（0.1.0-44，与根包
+	// JSON 兜底同一修复）——长 actor/event_type 曾让 AUDIT 帧无视
+	// maxMsgSize。envelope 四键之外仅剩这两个可选键，收缩到空后
+	// 固定开销必然放得下。
+	for {
+		data, err := json.Marshal(logData)
+		if err == nil && len(data) <= maxBytes {
+			return data
+		}
+		if actor, _ := logData["actor"].(string); actor != "" {
+			logData["actor"] = textutil.TruncateUTF8(actor, len(actor)/2)
+			continue
+		}
+		if et, _ := logData["event_type"].(string); et != "" {
+			logData["event_type"] = textutil.TruncateUTF8(et, len(et)/2)
+			continue
+		}
+		return data // 防御性兜底：仅剩 envelope 固定开销，不可能到达
 	}
 }
 

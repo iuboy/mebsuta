@@ -152,11 +152,18 @@ main() {
             run_unit_tests
             run_vet
             run_staticcheck
-            run_fmt_check
+            # set -e 会在这里中止脚本——显式接管返回值，fmt 失败仍跑
+            # coverage 与 cleanup，最后以失败退出（与下方注释语义一致）。
+            FMT_FAILED=0
+            run_fmt_check || FMT_FAILED=1
             # Run coverage even if fmt check fails — formatting issues
             # shouldn't block developers from seeing coverage metrics.
             run_coverage
             cleanup
+            if [ "$FMT_FAILED" -ne 0 ]; then
+                print_error "fmt check failed"
+                exit 1
+            fi
             ;;
         unit)
             run_unit_tests

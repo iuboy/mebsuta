@@ -53,10 +53,10 @@ PR 审查与重构的判定依据。约定优先级：正确性 > 一致性 > �
     前缀**（目录已承载包名——`database/handler.go` 而非
     `database/database_handler.go`；单文件包按主题命名如
     `attrutil/flatten.go`）。根包主文件 `mebsuta.go` 为模块惯例保留。
-    **测试文件主题 ≤ 2 词**；审计轮次编号与来源项目名不入文件名
-    （写入测试顶部注释——如 `hardening_test.go` 而非
-    `security_audit5_test.go`）；`regress` 拼写统一（不混用
-    `regression`）；同主题回归测试合并一个文件（不设 `*_2`）。
+    **测试文件主题 ≤ 2 词**；同主题回归测试合并一个文件
+    （不设 `*_2`）。**例外——全量审查的回归测试**：按审查轮次合并为
+    `regression_<rev>_test.go`（如 `regression_044_test.go`，根包与
+    子包同款，0.1.0-44 起为既成约定；轮次说明写在文件顶部注释）。
 16. **测试包形态**：默认内部包测试（可用未导出面）；仅当需要导入本
     模块其他子包时用外部包 `mebsuta_test`（先例：facade_test.go）。
 

@@ -31,6 +31,23 @@ type CapturedRecord struct {
 	Attrs   []slog.Attr
 }
 
+// resolvedAttr 解析属性中的 LogValuer（slog 契约：handler 在处理前解析
+// ——stdlib 全部 handler 如此）。未解析的 KindLogValuer 值让
+// AssertHasAttr 对已解析值的断言必然失败（Kind 不匹配）（0.1.0-44）。
+// 组值递归解析子属性。
+func resolvedAttr(a slog.Attr) slog.Attr {
+	a.Value = a.Value.Resolve()
+	if a.Value.Kind() == slog.KindGroup {
+		children := a.Value.Group()
+		out := make([]slog.Attr, len(children))
+		for i, c := range children {
+			out[i] = resolvedAttr(c)
+		}
+		a.Value = slog.GroupValue(out...)
+	}
+	return a
+}
+
 // CaptureHandler 是把所有记录捕获到内存供测试断言的 slog.Handler。
 // 并发安全。
 type CaptureHandler struct {
@@ -64,7 +81,7 @@ func (h *CaptureHandler) Handle(_ context.Context, r slog.Record) error {
 		Message: r.Message,
 	}
 	r.Attrs(func(a slog.Attr) bool {
-		rec.Attrs = append(rec.Attrs, a)
+		rec.Attrs = append(rec.Attrs, resolvedAttr(a))
 		return true
 	})
 	h.records = append(h.records, rec)
@@ -76,8 +93,12 @@ func (h *CaptureHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	return &captureAttrsHandler{parent: h, attrs: attrs}
 }
 
-// WithGroup 实现 slog.Handler。
+// WithGroup 实现 slog.Handler。空名按 slog 契约是 no-op——返回接收者
+// （0.1.0-44：无条件创建子 handler 曾让直连 handler 组合产生 ".k" 键）。
 func (h *CaptureHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return h
+	}
 	return &captureGroupHandler{parent: h, group: name}
 }
 
@@ -156,6 +177,10 @@ func (h *captureAttrsHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 }
 
 func (h *captureAttrsHandler) WithGroup(name string) slog.Handler {
+	// slog：WithGroup("") 是 no-op——返回接收者（0.1.0-44）。
+	if name == "" {
+		return h
+	}
 	// 拼接 group，使 WithGroup("g1").WithAttrs(...).WithGroup("g2")
 	// 产出 "g1.g2" 而不是丢弃 "g1"。
 	joinedGroup := name
@@ -199,6 +224,11 @@ func (h *captureGroupHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 }
 
 func (h *captureGroupHandler) WithGroup(name string) slog.Handler {
+	// slog：WithGroup("") 是 no-op——返回接收者（0.1.0-44：无条件拼接
+	// 曾产出 ".g" 前导带点的 group）。
+	if name == "" {
+		return h
+	}
 	return &captureGroupHandler{parent: h.parent, group: h.group + "." + name, attrs: h.attrs}
 }
 

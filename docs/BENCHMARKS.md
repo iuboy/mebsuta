@@ -16,21 +16,29 @@ stderr 的丢弃报告中继进 stdout 扰动读数）。
 `AddSource: true` 时按 PC 缓存，每个调用点只解析一次。下表 Stdout
 各行为新默认（无 source）形态。
 
+2026-12-10（0.1.0-44）重测刷新（二进制直跑、三轮均值，Go 1.27.5）：
+allocs 列与 11-24 表的差异是真实代码变化——`AddSource` 默认关闭
+（0.1.0-40，晚于上表采集）统一减去 source 捕获的 2 allocs（sampling
+9→7、metrics 13→11、context 14→12、async 8→7）；console 1→4 来自
+0.1.0-43 的 `ReplaceAttr` 环防护探测（每属性一次 `json.Marshal` 探测，
+可编码值零输出变化）。ns/op 与 B/op 另有工具链级漂移（页首说明：
+仅做相对比较）。
+
 ## Handler 开销
 
 | Handler | ns/op | B/op | allocs/op |
 |---------|-------|------|-----------|
-| StdoutHandler (JSON, 无 source) | 1026 | ~260 | 11 |
+| StdoutHandler (JSON, 无 source) | ~870 | ~655 | 11 |
 | StdoutHandler (JSON, AddSource) | 见上方对照说明 | — | — |
-| StdoutHandler (Console) | 450 | 183 | 1 |
-| StdoutHandler (WithAttrs) | 1051 | ~390 | 14 |
-| SamplingHandler (pass) | 783 | 812 | 9 |
-| SamplingHandler (drop) | 160 | 0 | 0 |
-| MetricsHandler | 982 | 957 | 13 |
-| ContextExtractor | 1033 | 988 | 14 |
-| AsyncHandler | 323 | 460 | 8 |
-| AsyncHandler (LargeBuffer, 10000) | 308 | 456 | 7 |
-| HandlerChain (Sampling→Async→Stdout) | 336 | 473 | 8 |
+| StdoutHandler (Console) | ~552 | ~234 | 4 |
+| StdoutHandler (WithAttrs) | ~966 | ~855 | 14 |
+| SamplingHandler (pass) | ~680 | ~515 | 7 |
+| SamplingHandler (drop) | ~141 | 0 | 0 |
+| MetricsHandler | ~907 | ~664 | 11 |
+| ContextExtractor | ~850 | ~700 | 12 |
+| AsyncHandler | ~318 | ~390 | 7 |
+| AsyncHandler (LargeBuffer, 10000) | ~370 | ~340 | 7 |
+| HandlerChain (Sampling→Async→Stdout) | ~335 | ~393 | 7 |
 
 Stdout/File 的 `MaxRecordBytes` 预算（0.1.0-36）默认关闭（0 = 不限），
 对上表零影响；启用后 JSON 行多一次长度比较，超限记录才付裁剪成本。
@@ -43,9 +51,9 @@ handler 链也经 safeMulti，panic 遏制与链长无关）：
 
 | 配置 | ns/op | B/op | allocs/op |
 |------|-------|------|-----------|
-| 2 handlers | 1803 | 1872 | 26 |
-| 4 handlers | 3382 | 3643 | 52 |
-| 2 handlers (parallel) | 567 | 1510 | 26 |
+| 2 handlers | ~1575 | ~1271 | 22 |
+| 4 handlers | ~3044 | ~2450 | 44 |
+| 2 handlers (parallel) | 567 | 1510 | 26（0.1.0-36 值，未重测） |
 
 ## 并行吞吐
 

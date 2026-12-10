@@ -1,10 +1,13 @@
 package database
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/iuboy/mebsuta"
@@ -135,9 +138,17 @@ func withStoredSpanContext(ctx context.Context, e dbLogEntry) context.Context {
 // 属性。文档由 attrutil 展平生成，值都是
 // 标量；嵌套/异类值退化为 fmt 形式而非
 // 被丢弃。
+//
+// 数字经 json.Number 解码（0.1.0-44）：默认的 float64 解码曾让超出
+// 2^53 的整数静默失真——9007199254740993 落库后 relay 出去变成
+// 9007199254740992，而 round-trip 相等检查察觉不到这一丢失（雪花 ID、
+// 金额分片等正是日志属性里的常见值）。签名路径的 canonicalFields
+// 已用同一手法规避。
 func jsonAttrs(fields json.RawMessage) []attribute.KeyValue {
+	dec := json.NewDecoder(bytes.NewReader(fields))
+	dec.UseNumber()
 	var m map[string]any
-	if err := json.Unmarshal(fields, &m); err != nil {
+	if err := dec.Decode(&m); err != nil {
 		return nil
 	}
 	out := make([]attribute.KeyValue, 0, len(m))
@@ -147,21 +158,35 @@ func jsonAttrs(fields json.RawMessage) []attribute.KeyValue {
 			out = append(out, attribute.String(k, t))
 		case bool:
 			out = append(out, attribute.Bool(k, t))
-		case float64:
-			// U2：JSON 解码把一切数字落为 float64；整数值恢复为
-			// Int64，OTel 侧才保得住 int 性（否则计数器类属性在
-			// relay 出去后全变成浮点）。round-trip 相等才恢复——
-			// 真小数与超出 int64 精度的大数保持 float64。
-			if i := int64(t); float64(i) == t {
-				out = append(out, attribute.Int64(k, i))
-			} else {
-				out = append(out, attribute.Float64(k, t))
-			}
+		case json.Number:
+			out = append(out, numericAttr(k, t))
 		default:
+			// 嵌套容器与 null：退化呈现而非丢弃。json.Number 经 %v
+			// 渲染其原始字面量（UseNumber 的收益同样覆盖嵌套值）。
 			out = append(out, attribute.String(k, fmt.Sprintf("%v", t)))
 		}
 	}
 	return out
+}
+
+// numericAttr 把 JSON 数字字面量映射为保真的 OTel 属性值：
+//   - int64 范围内的整数 → Int64（含 2^53 之上的精确整数——float64
+//     在该区间已不能逐值区分，Int64 才保得住）；
+//   - 超出 int64 的整数字面量 → 十进制文本（OTel 无 128 位整数表示；
+//     经 float64 曾静默失真，文本保留精确值）；
+//   - 其余（真小数）→ Float64。
+func numericAttr(key string, n json.Number) attribute.KeyValue {
+	lit := n.String()
+	if i, err := strconv.ParseInt(lit, 10, 64); err == nil {
+		return attribute.Int64(key, i)
+	}
+	if !strings.ContainsAny(lit, ".eE") {
+		return attribute.String(key, lit)
+	}
+	if f, err := strconv.ParseFloat(lit, 64); err == nil {
+		return attribute.Float64(key, f)
+	}
+	return attribute.String(key, lit)
 }
 
 // relayBatch relay 一个刚提交的批次（事务双写
@@ -199,7 +224,10 @@ func (h *Handler) markRelayed(ctx context.Context, ids []string) {
 	ctx, cancel := context.WithTimeout(ctx, relayOpTimeout)
 	defer cancel()
 	if err := h.db.WithContext(ctx).Table(h.table).Where("id IN ?", ids).Update("relayed_at", time.Now()).Error; err != nil {
-		h.errorHandler.Report(&mebsuta.HandlerError{
+		// 异步派发（0.1.0-44）：调用方是 run worker 与 relay 扫描器——
+		// 两者都在 wg 内，同步回调重入 Close 会以 wg.Wait 自死锁
+		//（handlerkit.ErrorSlot.ReportAsync 的统一口径）。
+		h.errorHandler.ReportAsync(&mebsuta.HandlerError{
 			Component: "database", Operation: "relay-mark",
 			Err: fmt.Errorf("mark %d rows relayed (they stay pending for reconciliation): %s", len(ids), sanitizeDBError(err)),
 		})
@@ -272,7 +300,9 @@ func (h *Handler) scanOnce(ctx context.Context, batch int) {
 			q = q.Where("id > ?", lastID)
 		}
 		if err := q.Order("id ASC").Limit(chunk).Find(&page).Error; err != nil {
-			h.errorHandler.Report(&mebsuta.HandlerError{
+			// 异步派发（0.1.0-44）：本路径运行在 relay 扫描器（wg 内），
+			// 同步回调重入 Close 会自死锁。
+			h.errorHandler.ReportAsync(&mebsuta.HandlerError{
 				Component: "database", Operation: "relay-scan",
 				Err: fmt.Errorf("query pending relay rows: %s", sanitizeDBError(err)),
 			})

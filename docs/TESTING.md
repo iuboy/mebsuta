@@ -10,7 +10,8 @@
 go test -race -count=1 ./...
 go vet ./...
 gofmt -s -l .
-go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+staticcheck ./...   # go install honnef.co/go/tools/cmd/staticcheck@2026.2.2
 ```
 
 `govulncheck` 需要联网更新漏洞数据。
@@ -74,7 +75,7 @@ go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 - **partial**: 覆盖不完整（见 Notes）
 - **missing**: 无测试覆盖
 
-覆盖率以 `go test -race -count=1 -cover ./...` 实时输出为准（CI 每次运行），不再手工维护快照表。
+覆盖率以 `go test -race -count=1 -cover ./...` 实时输出为准（本地运行；CI 不跑覆盖率，只跑 race 单元检查），不再手工维护快照表。
 
 ## Open Coverage Gaps
 
@@ -85,7 +86,8 @@ No open P0 coverage gaps are currently tracked.
 - **失败不降级**：环境故障（拨号失败、端口耗尽）是失败，不是跳过。
   `t.Skip`/`t.Logf + return` 会让回归在 CI 上间歇性地从未运行，且输出
   里混在 `ok` 中看不出来。对已知的瞬时故障用带重试的构造
-  （mbta/syslog 的 `dialOrFail`），重试耗尽才失败。
+  （`dialOrFail` 已随 0.1.0-43 删除——由 `holdServer` 夹具保证初始拨号
+  成功，见 syslog 的 `mustNewHandler`），重试耗尽才失败。
 - **等待要可控**：需要把 worker 停在某个状态时，用可注入的闸门
   （mbta 的 `retryGate`）而不是秒级超时 + 固定 `sleep`。固定 sleep
   在负载下会漂移，且让测试变慢。

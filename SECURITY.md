@@ -36,5 +36,5 @@
   跨信任边界的审计归因需要进程外的签名链（`database.IntegritySigner`
   + 外部锚点）配合。
 - **供应链**：`go.mod` 的 replace 钉住 iuboy 世系防代理缓存倒退；
-  CI 每次运行 govulncheck + staticcheck + gosec + gitleaks（全历史），
+  CI 每次运行 govulncheck + staticcheck，gosec 与 gitleaks（全历史）
   每周定时扫一轮（`.github/workflows/security-scan.yml`）。

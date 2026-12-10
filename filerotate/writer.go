@@ -84,9 +84,10 @@ type errorFunc struct {
 const maxRotateCompressors = 4
 
 // rotateFailCooldown 是轮转失败后的重试冷却窗。0.1 秒以下的值没有意义
-// (退化为无冷却);上限即本常量,不暴露配置面——持续失败的正确处置是
-// 运维介入,不是调参。
-const rotateFailCooldown = time.Second
+// (退化为无冷却);上限即本值,不暴露配置面——持续失败的正确处置是
+// 运维介入,不是调参。var 是为了让安全测试能缩小它(与 isolateBudget/
+// connectTimeout 同一口径);生产恒为 1 秒。
+var rotateFailCooldown = time.Second
 
 // New 根据给定配置创建轮转文件 writer。
 func New(cfg Config) (*Writer, error) {
@@ -112,9 +113,6 @@ func New(cfg Config) (*Writer, error) {
 	if err != nil {
 		_ = root.Close()
 		return nil, err
-	}
-	if err != nil {
-		return nil, fmt.Errorf("open log file: %w", err)
 	}
 
 	w := &Writer{
@@ -148,6 +146,27 @@ func (w *Writer) Write(p []byte) (int, error) {
 
 	w.mu.Lock()
 
+	// 上次轮转失败后未恢复（file 缺席且未关闭）：冷却窗已过则重试恢复
+	// （0.1.0-44：恢复失败不再永久关闭——权限恢复后写入自动续上），
+	// 仍无文件则按丢失计数并限频上报。此前该形态的写入在下面的早退
+	// 分支静默返回 os.ErrClosed——既不计 writeFailed 也不上报，文件
+	// 日志 100% 丢失而观测面全绿（实验复现：1000 次写入全败、
+	// FailedWrites()=0）。
+	if !w.closed.Load() && w.file == nil {
+		if !w.rotateFailAt.IsZero() && time.Since(w.rotateFailAt) >= rotateFailCooldown {
+			w.recoverOpen(w.cfg.Path)
+		}
+		if w.file == nil {
+			w.writeFailed.Add(1)
+			if w.writeGate.Allow() {
+				w.addRotateErrors(&Error{Op: "write", Err: errors.New("log file unavailable (rotation failed; recovery pending or failed)")})
+			}
+			w.dispatchRotateErrors()
+			w.mu.Unlock()
+			return 0, os.ErrClosed
+		}
+	}
+
 	if w.closed.Load() || w.file == nil {
 		w.mu.Unlock()
 		return 0, os.ErrClosed
@@ -158,9 +177,19 @@ func (w *Writer) Write(p []byte) (int, error) {
 		w.rotateLocked()
 	}
 
-	// H1：rotateLocked 可能失败（磁盘满、权限、恢复失败），
-	// 导致 w.file == nil。重新检查以避免空指针 panic。
+	// H1：rotateLocked 可能失败（磁盘满、权限、恢复失败），导致
+	// w.file == nil。本次轮转刚失败时冷却窗未过、直接按丢失计数；
+	// 冷却已过（rotateLocked 因冷却提前返回）则先重试恢复。
 	if w.file == nil {
+		if !w.rotateFailAt.IsZero() && time.Since(w.rotateFailAt) >= rotateFailCooldown {
+			w.recoverOpen(w.cfg.Path)
+		}
+	}
+	if w.file == nil {
+		w.writeFailed.Add(1)
+		if w.writeGate.Allow() {
+			w.addRotateErrors(&Error{Op: "write", Err: errors.New("log file unavailable (rotation failed; recovery pending or failed)")})
+		}
 		w.dispatchRotateErrors()
 		w.mu.Unlock()
 		return 0, os.ErrClosed
@@ -445,11 +474,15 @@ func (w *Writer) addRotateErrors(errs ...error) {
 // needsRotation() 检查符合实际，而不是立刻触发
 // 重复轮转循环。错误收集进 pendingRotateErrors，由
 // reportRotateErrors() 在锁外清空（M4）。
+//
+// 0.1.0-44：重开失败不再置 closed——writer 进入冷却窗，由 Write 路径
+// 在冷却窗过后重试恢复。此前的永久关闭让权限恢复后的每一次写入都
+// 静默返回 os.ErrClosed，丢失对 Dropped() 完全不可见。
 func (w *Writer) recoverOpen(path string) {
 	f, fi, err := openAppend(w.root, filepath.Base(path), w.cfg.FileMode)
 	if err != nil {
 		w.addRotateErrors(&Error{Op: "rotate", Err: fmt.Errorf("recover open failed: %w", err)})
-		w.closed.Store(true)
+		w.rotateFailAt = time.Now()
 		return
 	}
 	// 重开成功也是一次失败的轮转：进入冷却窗，下一次 Write 才重试。
@@ -592,11 +625,21 @@ func (w *Writer) cleanupBackupsLocked() {
 	}
 }
 
-// reportError 在 onError 非 nil 时调用它，否则回退到 stderr。
+// reportError 在 onError 非 nil 时调用它，否则回退到 stderr。回调 panic
+// 一律恢复（0.1.0-44）：Write 的异步派发 goroutine 与压缩 goroutine 都在
+// 没有恢复的调用栈里执行本函数——用户的 OnError 若 panic 曾直接击杀
+// 进程（实验复现，退出码 2）。与 handlerkit.ReportError 同一纪律：上报
+// 失败转为尽力 stderr 写，不静默也不带倒宿主。
 func reportError(onError func(error), err error) {
-	if onError != nil {
-		onError(err)
+	if onError == nil {
+		return
 	}
+	defer func() {
+		if p := recover(); p != nil {
+			fmt.Fprintf(os.Stderr, "filerotate: OnError panic recovered: %v (original error: %v)\n", p, err)
+		}
+	}()
+	onError(err)
 }
 
 // defaultOnError 将错误详情写入 os.Stderr。

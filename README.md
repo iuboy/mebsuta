@@ -11,8 +11,10 @@
 go get github.com/iuboy/mebsuta@v0.1.0-43
 ```
 
-可用版本见 [CHANGELOG](CHANGELOG.md)；标签列表以
-`go list -m -versions github.com/iuboy/mebsuta` 为准（含旧世系，勿用）。
+可安装版本以 `go list -m -versions github.com/iuboy/mebsuta` 为准
+（含旧世系，勿用）——**只有 git 标签存在的版本可 `go get`**；
+[CHANGELOG](CHANGELOG.md) 的小节是完整开发历史，其中部分 rev 未打标、
+不可安装。
 
 ## 快速开始
 

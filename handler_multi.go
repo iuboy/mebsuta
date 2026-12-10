@@ -235,19 +235,25 @@ func unwrapOf(h slog.Handler) (slog.Handler, bool) {
 	return nil, false
 }
 
-// errStopWalk 是 walkHandlers 的内部哨兵:visit 返回它时遍历立即正常
-// 终止(walkHandlers 返回 nil),供"找到即停"的查找类遍历使用。
+// errStopWalk 是 walkHandlers 的内部哨兵:visit 返回它时整棵图遍历立即
+// 终止——包括 fanout 的兄弟分支(walkHandlers 将其归一为 nil,不外泄),
+// 供"找到即停"的查找类遍历使用。0.1.0-44 前它只跳过本子树,兄弟分支
+// 继续遍历,"找到即停"在 fanout 下并不成立。
 var errStopWalk = errors.New("mebsuta: stop walk")
 
 // walkHandlers 以统一口径遍历 handler 图:每个节点先交 visit,再沿
 // handlerUnwrapper 装饰器链下行,并展开 *safeMulti 的全部 fanout 子
 // handler。内置 handler(handlerIdentifier)按稳定 id 去重;环与超深
-// 链由 maxUnwrapDepth 保证终止。visit 返回非哨兵错误时立即中止遍历并
-// 原样返回;需要收集全部节点错误的调用方(CloseAll)在 visit 内
-// 自行累积。CloseAll、SetLevel、SetFileMaxAge、findSelfBuffered 与
-// findDroppedCounter 共用本遍历,新增运维面时在此之上挂 visit 即可。
+// 链由 maxUnwrapDepth 保证终止。visit 返回 errStopWalk 时整棵图终止
+// (哨兵被归一为 nil);返回非哨兵错误时立即中止遍历并原样返回;需要
+// 收集全部节点错误的调用方(CloseAll)在 visit 内自行累积。
+// CloseAll、SetLevel、SetFileMaxAge、findSelfBuffered 与
+// findDroppedCounters 共用本遍历,新增运维面时在此之上挂 visit 即可。
 func walkHandlers(h slog.Handler, visit func(slog.Handler) error) error {
-	return walkDepth(h, visit, map[uint64]struct{}{}, 0)
+	if err := walkDepth(h, visit, map[uint64]struct{}{}, 0); err != nil && err != errStopWalk {
+		return err
+	}
+	return nil
 }
 
 // walkDepth 是 walkHandlers 的递归实现。visited 在同一次遍历的所有
@@ -269,7 +275,9 @@ func walkDepth(h slog.Handler, visit func(slog.Handler) error, visited map[uint6
 	}
 	if err := visit(h); err != nil {
 		if err == errStopWalk {
-			return nil
+			// 0.1.0-44：哨兵向上传播、整棵图终止——fanout 的兄弟分支
+			// 不再继续遍历（此前仅跳过本子树）。
+			return errStopWalk
 		}
 		return err
 	}

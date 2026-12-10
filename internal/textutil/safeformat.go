@@ -88,6 +88,18 @@ func (sf *safeFormatter) value(sb *strings.Builder, v reflect.Value, depth int) 
 			sb.WriteString("<nil>")
 			return
 		}
+		// 零长 map/slice 不登记地址（0.1.0-44）：Go 的零容量分配共享
+		// runtime.zerobase，同一结构里第二个及之后的空容器会拿到同一
+		// 地址而被误判为环——实测 {A:[] B:<cycle>}。空容器本无可递归，
+		// 直接渲染空形态后返回。
+		if (v.Kind() == reflect.Map || v.Kind() == reflect.Slice) && v.Len() == 0 {
+			if v.Kind() == reflect.Map {
+				sb.WriteString("map[]")
+			} else {
+				sb.WriteString("[]")
+			}
+			return
+		}
 		addr := v.Pointer()
 		if _, cyc := sf.seen[addr]; cyc {
 			sb.WriteString("<cycle>")

@@ -28,6 +28,15 @@ v0.1.<patch>-<rev>
 1. CHANGELOG 定版（新变更 patch 递增、rev 复位 0；同 patch 热修递增 rev）。
 2. 打 `v0.1.x-<rev>` 标签推送 → release.yml 出 Release。
 
+## 可安装版本
+
+**可 `go get` 的版本 = git 标签存在的版本**，以
+`go list -m -versions github.com/iuboy/mebsuta` 为准。CHANGELOG 的小节
+是完整开发历史：部分 rev（0.1.0-2…22、0.1.0-32…39）只有定版小节、
+从未打标——其变更内容随后续已打标版本进入模块代理，这些版本号本身
+不可安装（0.1.0-44 声明；README 同步对齐）。不回溯补打历史标签：
+那会让模块代理对旧 commit 树出具"已发布"的承诺。
+
 ## Legacy Tags（已移除）
 
 旧世系标签 `v0.1.0`–`v0.8.0` 及 `latest` 已从仓库（本地与远程）移除，

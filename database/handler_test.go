@@ -112,14 +112,19 @@ func TestHandler_BatchRetryExhaustion(t *testing.T) {
 	var (
 		reported atomic.Int64
 		lastErr  atomic.Pointer[error]
+		// lostSeen 等待"丢失报告"这一明确信号：0.1.0-44 起重试失败与
+		// 丢失报告均异步派发，"计数到达 N"与"最后一条已存入"之间存在
+		// 观察窗口（Add 与 Store 交错），最后一条可能是重试错误。
+		lostSeen atomic.Bool
 	)
 
 	// 换上错误处理器以捕获调用。
 	h.SetErrorHandler(func(he *mebsuta.HandlerError) {
 		reported.Add(1)
-		{
-			e := he.Err
-			lastErr.Store(&e)
+		e := he.Err
+		lastErr.Store(&e)
+		if strings.Contains(e.Error(), "records lost") {
+			lostSeen.Store(true)
 		}
 	})
 
@@ -127,12 +132,13 @@ func TestHandler_BatchRetryExhaustion(t *testing.T) {
 	r := slog.NewRecord(time.Now(), slog.LevelInfo, "retry test", 0)
 	require.NoError(t, h.Handle(context.Background(), r), "handle should not return error")
 
-	// 等待 flush 重试耗尽（3 次重试 × 1ms 延迟）。
+	// 等待丢失报告落地（3 次重试 × 1ms 延迟之后）。
 	require.Eventually(t, func() bool {
-		return reported.Load() >= int64(finalFlushRetries+1)
-	}, 2*time.Second, 50*time.Millisecond, "error handler should receive all retry errors plus final loss report")
+		return lostSeen.Load()
+	}, 2*time.Second, 50*time.Millisecond,
+		"error handler should receive all retry errors plus the final loss report; got %d", reported.Load())
 
-	// 验证错误消息提到重试耗尽后记录丢失。
+	// 验证错误消息提到重试耗尽后记录丢失（丢失报告是最后一条）。
 	errPtr := lastErr.Load()
 	require.NotNil(t, errPtr, "last error should not be nil")
 	require.Contains(t, (*errPtr).Error(), "records lost",
@@ -569,9 +575,14 @@ func TestHandler_FlushRetries(t *testing.T) {
 	}
 	_ = h.flush(batch, 1*time.Millisecond) // 结果经上方的重试计数器断言
 
-	// 应恰好重试 finalFlushRetries（3）次。
+	// 应恰好重试 finalFlushRetries（3）次。0.1.0-44 起重试失败的上报经
+	// ReportAsync 异步派发（worker 同步回调重入 Close 会自死锁）——
+	// 轮询等待计数落定。
+	require.Eventually(t, func() bool {
+		return retryCount.Load() == int64(finalFlushRetries)
+	}, 2*time.Second, 10*time.Millisecond, "flush should retry exactly %d times", finalFlushRetries)
 	require.Equal(t, int64(finalFlushRetries), retryCount.Load(),
-		"flush should retry exactly %d times", finalFlushRetries)
+		"retry count must be exact, not more")
 }
 
 // TestHandler_DroppedTracksDrops 验证记录被丢弃时
@@ -1361,5 +1372,6 @@ func TestFlush_IsolationBudgetIsBounded(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		return strings.Contains(strings.Join(reports, "\n"), "isolation budget")
-	}, 3*time.Second, 10*time.Millisecond, "the remainder drop must name its cause; got %d reports: %q", len(reports), reports)
+	}, 3*time.Second, 10*time.Millisecond,
+		"the remainder drop must name its cause") // 锁外不读取 reports（异步上报后即数据竞争）
 }

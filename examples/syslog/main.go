@@ -24,7 +24,11 @@ func main() {
 		mebsuta.WithHandler(syslogH),
 	)
 	if err != nil {
-		panic(syslogH.Close())
+		// H6：关闭 handler 做清理，但用真正的 err panic——
+		// 原来的 `panic(syslogH.Close())` 丢弃了 err，Close 成功时甚至
+		// 会 panic(nil)。
+		_ = syslogH.Close()
+		panic(err)
 	}
 	slog.SetDefault(logger)
 	defer func() { _ = mebsuta.CloseAll(logger.Handler()) }()
