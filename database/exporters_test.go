@@ -40,6 +40,13 @@ func newExporterDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	gdb, err := gorm.Open(sqlite.Open(t.TempDir()+"/exporters.db"), &gorm.Config{})
 	require.NoError(t, err)
+	// windows 上打开中的 sqlite 文件无法删除：TempDir 清理前必须关掉 gorm
+	// 连接池（t.Cleanup LIFO 晚于 TempDir 注册、先于其清理执行）。
+	t.Cleanup(func() {
+		if sqlDB, err := gdb.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
 	require.NoError(t, AutoMigrateTables(gdb, "spans", "metrics"))
 	return gdb
 }

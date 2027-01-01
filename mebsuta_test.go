@@ -413,12 +413,23 @@ func (m *mockMetrics) IncDroppedN(name string, n int64) {
 	m.mu.Unlock()
 }
 
+// slowHandler 在 Handle 里人为引入 5ms 延迟：windows 时钟粒度下亚毫秒级
+// handler 的耗时测量会得到 0s，非零 duration 断言需要可测的工作量。
+type slowHandler struct {
+	slog.Handler
+}
+
+func (h slowHandler) Handle(ctx context.Context, r slog.Record) error {
+	time.Sleep(5 * time.Millisecond)
+	return h.Handler.Handle(ctx, r)
+}
+
 func TestMetricsHandler_Handle(t *testing.T) {
 	var buf bytes.Buffer
 	inner, err := newStdoutHandlerWithWriter(&buf, StdoutConfig{Level: slog.LevelInfo})
 	require.NoError(t, err)
 	mm := &mockMetrics{}
-	h := mustMetrics(t, inner, mm, "test")
+	h := mustMetrics(t, slowHandler{inner}, mm, "test")
 
 	logger := slog.New(h)
 	logger.Info("hello")

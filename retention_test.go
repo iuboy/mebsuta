@@ -18,6 +18,9 @@ func TestSetFileMaxAgeReachesFileHandler(t *testing.T) {
 		UseStdout(StdoutConfig{Level: slog.LevelInfo, Format: "json"}),
 	)
 	require.NoError(t, err)
+	// FileHandler 持有日志文件：windows 上打开中的文件无法删除，测试结束前
+	// 必须显式关闭，否则 t.TempDir 清理 unlinkat 失败判测试失败。
+	t.Cleanup(func() { _ = CloseAll(l.Handler()) })
 	require.NoError(t, SetFileMaxAge(l.Handler(), 7), "SetFileMaxAge")
 	// 图内文件 handler 的 writer 保留窗已改（in-package 可达性断言）。
 	h := l.Handler()

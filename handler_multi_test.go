@@ -147,7 +147,8 @@ func TestChain_MetricsSamplingAsync(t *testing.T) {
 	require.NoError(t, err)
 	mm := &mockMetrics{}
 
-	sampled := mustSampling(t, stdout, SamplingConfig{Enabled: true, Initial: 100, Thereafter: 1, Window: time.Second})
+	// slowHandler 包裹：见 mebsuta_test.go——windows 粗时钟下亚毫秒耗时测得 0s。
+	sampled := mustSampling(t, slowHandler{stdout}, SamplingConfig{Enabled: true, Initial: 100, Thereafter: 1, Window: time.Second})
 	async := mustAsync(t, sampled, AsyncConfig{BufferSize: 64})
 	metrics := mustMetrics(t, async, mm, "chain-test")
 
