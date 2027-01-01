@@ -21,6 +21,12 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    # windows runner 的 run: 默认走 pwsh——`test -z "$(gofmt …)"` 等 POSIX
+    # 语法在 pwsh 下 command not found 直接 exit 1（gofmt 根本没参与判定）。
+    # 三平台统一 bash（windows 走 Git Bash），矩阵行为一致。
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
