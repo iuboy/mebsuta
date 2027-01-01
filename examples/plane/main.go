@@ -60,7 +60,7 @@ func main() {
 
 	// 输出三个目的地的内容。
 	for _, name := range []string{"business.log", "audit.log"} {
-		b, _ := os.ReadFile(filepath.Join(dir, name))
+		b, _ := os.ReadFile(filepath.Join(dir, name)) // #nosec G304——示例读自身刚写入的固定文件名
 		fmt.Printf("== %s ==\n%s\n", name, b)
 	}
 }

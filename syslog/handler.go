@@ -531,7 +531,7 @@ func backoffDelay(retries int32) time.Duration {
 	}
 	base := time.Second << min(r, 30)
 	base = min(base, maxReconnectDelay)
-	jitter := time.Duration(rand.Int64N(int64(base) / 2))
+	jitter := time.Duration(rand.Int64N(int64(base) / 2)) // #nosec G404——重连抖动仅需均匀分布，无密钥/安全用途
 	return base/2 + jitter
 }
 

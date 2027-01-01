@@ -50,7 +50,7 @@ func LoadTLSConfig(c TLSConfig) (*tls.Config, error) {
 	cfg := &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		ServerName:         c.ServerName,
-		InsecureSkipVerify: c.InsecureSkipVerify, //nolint:gosec // 显式选项，各 handler 启用时告警
+		InsecureSkipVerify: c.InsecureSkipVerify, // #nosec G402——显式选项，各 handler 启用时告警
 	}
 	if c.CAFile != "" {
 		pem, err := os.ReadFile(c.CAFile)

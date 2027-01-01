@@ -950,7 +950,7 @@ func newEventID(fallbackSeed int64) string {
 	// 十六进制字符。此前的 "%x%04x" 形式会产生可变宽度的 variant
 	// 半字节加 4 个固定字符，形成 5 字符组与
 	// 37 字符（非 UUID）字符串。
-	seed := uint64(fallbackSeed)
+	seed := uint64(fallbackSeed) // #nosec G115——确定性兜底 ID 仅做位型组装，符号位不构成安全边界
 	return fmt.Sprintf("00000000-0000-7%03x-%04x-%012x",
 		(seed>>40)&0xfff,           // 第 3 组：版本半字节后的 12 位
 		0x8000|((seed>>24)&0x0fff), // 第 4 组：variant 半字节（8）+ 12 位数据

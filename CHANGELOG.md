@@ -12,6 +12,64 @@
 版本号已被占用即视为重复：rev 向后延续至下一个未占用值，已发布版本号永不
 重用或覆盖。
 
+## [0.1.0-47] - 2027-01-01
+
+### Security
+
+- **go 指令 1.26.11 → 1.27.5**（消费方最低工具链随之升至 1.27.5）。
+  升级前以 CI 同款配置复现（govulncheck v1.9.0 + go1.26.11 工具链）：
+  5 个 stdlib 漏洞符号级可达，1.27.5 全部修复——GO-2026-7051（IDNA
+  处理 CPU 过耗，`spanFanout.ExportSpans` → `http.idnaASCII`）、
+  GO-2026-7052（trailer 去重 CPU 过耗）、GO-2026-7049（HTTPS 代理
+  HTTP/2 连接按目标 authority 入池）、GO-2026-7039
+  （Content-Disposition 头驻留内存）、GO-2026-7037（媒体类型解析
+  过量分配）。
+- **golang.org/x/net v0.63.0 → v0.64.0**（间接依赖；MVS 连带
+  golang.org/x/crypto v0.59.0 → v0.60.0）：GO-2026-7051/7052 同样
+  影响 x/net < v0.64.0，对照实验证实仅升 go 指令时 govulncheck 仍报
+  x/net 可达（退出码 3），发布门无法转绿。取公告列出的修复版而非
+  最新 v0.65.0（后者连带 5 个模块变动）。
+- **govulncheck 钉版 v1.9.0 → v1.11.0**（CI/发布门/TESTING.md 同步）。
+  注：govulncheck 以 `go env GOVERSION`（实际工具链）而非 go 指令
+  判定 stdlib 版本——本地 1.27.5 扫描干净不代表 CI 的 1.26.x 干净，
+  本地复现须 `GOTOOLCHAIN=<go 指令版本>`。
+- **gosec action v2.30.0 → v2.31.0**：该 action 的发布标签恒落后
+  容器镜像一版（标签 v2.30.0 实跑 gosec 2.29.0），故顺带把容器内
+  工具从 2.29.0 升至 2.30.0。gosec 容器内置旧版 Go（2.30.0 镜像为
+  go1.27.3）且 GOTOOLCHAIN=local，go 指令高于内置版本时 `go list`
+  拒载、gosec 静默扫空集并仍以退出码 0 报告成功（以 v2.31.0 标签
+  引用的镜像实测复现）——扫描看似绿灯实则什么都没扫。step 注入
+  `GOTOOLCHAIN=auto` 修复：容器按 go.mod 自动取工具链后真实扫描。
+  gosec v2.31.0 实测无新增发现；既有 4 处（G115/G404/G402/G304）
+  均为合理模式，按仓库 `#nosec` 风格补注理由（tls.go 原为
+  `//nolint:gosec`——golangci-lint 语法，gosec 不识别，实为无效
+  抑制，一并修正）。gosec 归零。
+
+### Fixed
+
+- **openGauss 集成容器自 0.1.0-44 起在 GitHub 上从未转绿**
+  （`opengauss/opengauss:5.0.0`）：该镜像的 gsql 在
+  `/usr/local/opengauss/bin` 且依赖 `/usr/local/opengauss/lib`，
+  不在容器默认 PATH/LD_LIBRARY_PATH——健康检查裸 `gsql` 恒
+  command not found（退出码 127），容器被判 unhealthy，integration
+  job 每次都死在 "Initialize containers"。DSN（user=gaussdb）实测
+  无误，角色与 logs 库均由入口脚本创建。健康检查改用全路径 gsql
+  并显式设置 LD_LIBRARY_PATH 与 `-W` 密码（gsql 不读 PGPASSWORD）。
+
+### Changed
+
+- **CI/CD 依赖全量升级**：actions/checkout v5.0.1 → v7.0.1、
+  actions/setup-go v7.0.0 → v7.1.0、dorny/paths-filter v4.0.2 →
+  v4.0.3、postgres 服务镜像 18-alpine → 19-alpine（CI 与本地
+  scripts/docker-compose.yml）。openGauss 镜像保持
+  `opengauss/opengauss:5.0.0`——Docker Hub 上该仓库 7.0.0 仅 RC
+  构建、无正式标签。staticcheck 2026.2.2、gitleaks-action v3.0.0
+  已是最新，未动。
+- go1.27.5 下全门复检：govulncheck v1.11.0、staticcheck 2026.2.2、
+  gosec 2.30.0（容器实跑版）均无发现；`go test -race` 全绿；集成
+  测试以 postgres:19-alpine + opengauss 5.0.0 实跑通过（CI 同款
+  DSN）。
+
 ## [0.1.0-46] - 2026-12-10
 
 ### Security

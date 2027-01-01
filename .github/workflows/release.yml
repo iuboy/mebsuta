@@ -35,8 +35,8 @@ jobs:
     needs: guard
     if: startsWith(github.ref_name, 'v') || startsWith(github.ref_name, 'go/v')
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
@@ -45,7 +45,7 @@ jobs:
       - run: test -z "$(gofmt -s -l .)"
       # 与 go-checks.yml 同一钉版（发布门对齐主 CI，0.1.0-44）。
       - run: go install honnef.co/go/tools/cmd/staticcheck@2026.2.2 && staticcheck ./...
-      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: Validate Go module path
         run: |
           module_path="$(go list -m)"
@@ -103,7 +103,7 @@ jobs:
     env:
       TAG_NAME: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

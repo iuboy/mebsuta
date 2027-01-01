@@ -22,8 +22,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
@@ -38,19 +38,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   integration:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:18-alpine
+        image: postgres:19-alpine
         env:
           POSTGRES_USER: test
           POSTGRES_PASSWORD: test
@@ -66,6 +66,13 @@ jobs:
       # 测试此前因 MEBSUTA_OPENGAUSS_DSN 未设置在 CI 恒 skip（decision
       # 11）。密码满足 openGauss 复杂度要求（大小写+数字+特殊字符）。
       # 若镜像标签/健康检查在后续 CI 运行中失效，优先调整这里。
+      #
+      # 健康检查用全路径 gsql（0.1.0-47）：该镜像的 gsql 在
+      # /usr/local/opengauss/bin 且依赖 /usr/local/opengauss/lib 的共享库，
+      # 不在容器默认 PATH/LD_LIBRARY_PATH——裸 `gsql` 恒 command not
+      # found（退出码 127），integration job 因此自 0.1.0-44 起在 GitHub
+      # 上从未转绿。gsql 不读 PGPASSWORD，密码经 -W 传入；gaussdb 角色
+      # 与 logs 库由入口脚本创建（实测 5.0.0 可用）。
       opengauss:
         image: opengauss/opengauss:5.0.0
         env:
@@ -74,13 +81,13 @@ jobs:
         ports:
           - 15432:5432
         options: >-
-          --health-cmd="gsql -U gaussdb -d postgres -c 'SELECT 1'"
+          --health-cmd="LD_LIBRARY_PATH=/usr/local/opengauss/lib /usr/local/opengauss/bin/gsql -h 127.0.0.1 -U gaussdb -W 'MebsutaTest#2026' -d postgres -tAc 'SELECT 1'"
           --health-interval=10s
           --health-timeout=10s
           --health-retries=18
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
