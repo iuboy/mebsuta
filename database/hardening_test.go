@@ -27,6 +27,7 @@ import (
 func TestScanOnce_ByteBudget_Resumable(t *testing.T) {
 	gdb, err := gorm.Open(sqlite.Open(t.TempDir()+"/budget.db"), &gorm.Config{})
 	require.NoError(t, err)
+	t.Cleanup(func() { closeDB(t, gdb) })
 	require.NoError(t, gdb.Table("logs").AutoMigrate(&dbLogEntry{}))
 
 	cap := &relayCapture{}
@@ -71,6 +72,7 @@ func TestScanOnce_ByteBudget_Resumable(t *testing.T) {
 func TestAutoMigrateTables_RejectsBadNames(t *testing.T) {
 	gdb, err := gorm.Open(sqlite.Open(t.TempDir()+"/names.db"), &gorm.Config{})
 	require.NoError(t, err)
+	t.Cleanup(func() { closeDB(t, gdb) })
 
 	err = AutoMigrateTables(gdb, "bad name; DROP TABLE x", "ok_metrics")
 	require.ErrorContains(t, err, "table name must match")

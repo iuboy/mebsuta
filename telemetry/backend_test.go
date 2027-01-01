@@ -17,6 +17,12 @@ import (
 func TestStart_DatabaseBackend(t *testing.T) {
 	gdb, err := gorm.Open(sqlite.Open(t.TempDir()+"/telemetry.db"), &gorm.Config{})
 	require.NoError(t, err)
+	// windows 上打开中的 sqlite 文件无法被 t.TempDir 清理删除，先登记关闭。
+	t.Cleanup(func() {
+		if sqlDB, err := gdb.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
 	require.NoError(t, database.AutoMigrateTables(gdb, "t_spans", "t_metrics"))
 
 	no := false

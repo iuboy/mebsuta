@@ -273,6 +273,16 @@ func TestHandler_AuditLevelNotDropped(t *testing.T) {
 	require.NoError(t, h.Close())
 }
 
+// closeDB 释放 gorm 底层连接池：windows 上打开中的 sqlite 文件无法被
+// t.TempDir 清理删除（unlinkat 报文件被占用），每个基于文件的连接都
+// 必须显式关闭。
+func closeDB(t *testing.T, gdb *gorm.DB) {
+	t.Helper()
+	if sqlDB, err := gdb.DB(); err == nil {
+		_ = sqlDB.Close()
+	}
+}
+
 // TestHandler_AuditLevelPersisted 用基于文件的 SQLite 验证
 // Audit 记录在 Close() 后仍然存在。
 func TestHandler_AuditLevelPersisted(t *testing.T) {
@@ -1055,6 +1065,8 @@ func TestHandler_RecordsDeliveredBeforeClose(t *testing.T) {
 
 	gdb, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
 	require.NoError(t, err, "open")
+	// windows 上打开中的 sqlite 文件无法被 t.TempDir 清理删除，先登记关闭。
+	t.Cleanup(func() { closeDB(t, gdb) })
 	require.NoError(t, gdb.Table("logs").AutoMigrate(&dbLogEntry{}), "migrate")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1082,6 +1094,7 @@ func TestHandler_RecordsDeliveredBeforeClose(t *testing.T) {
 	// 重新打开并验证
 	gdb2, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
 	require.NoError(t, err, "reopen")
+	t.Cleanup(func() { closeDB(t, gdb2) })
 	var count int64
 	gdb2.Table("logs").Count(&count)
 	require.Equal(t, int64(3), count, "expected 3 records")
@@ -1094,6 +1107,7 @@ func TestHandler_BatchWrite(t *testing.T) {
 
 	gdb, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
 	require.NoError(t, err)
+	t.Cleanup(func() { closeDB(t, gdb) })
 	require.NoError(t, gdb.Table("logs").AutoMigrate(&dbLogEntry{}))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1121,6 +1135,7 @@ func TestHandler_BatchWrite(t *testing.T) {
 
 	gdb2, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
 	require.NoError(t, err)
+	t.Cleanup(func() { closeDB(t, gdb2) })
 	var count int64
 	gdb2.Table("logs").Count(&count)
 	require.Equal(t, int64(batchSize+2), count, "expected records")

@@ -727,6 +727,8 @@ func TestOpenAppend_RefusesSymlink(t *testing.T) {
 	// 不再按平台跳过(F1)。
 	root, err := os.OpenRoot(dir)
 	require.NoError(t, err, "open log root")
+	// os.Root 持有目录句柄：windows 上打开中的目录无法被 t.TempDir 清理删除。
+	defer root.Close()
 
 	f, _, err := openAppend(root, "app.log", 0600)
 	if err == nil {
