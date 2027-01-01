@@ -35,7 +35,17 @@ jobs:
           cache-dependency-path: go.sum
       - run: go test -race -count=1 ./...
       - run: go vet ./...
-      - run: test -z "$(gofmt -s -l .)"
+      # gofmt 结果显式回显：windows 上曾出现空输出却 exit 1 的不透明失败，
+      # 裸 `test -z` 无法区分「有文件需整理」与「shell/工具链异常」——
+      # 失败必须带着文件名。
+      - name: gofmt check
+        run: |
+          unformatted=$(gofmt -s -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt -s 需要整理以下文件："
+            echo "$unformatted"
+            exit 1
+          fi
       # staticcheck 版本钉 2026.2.2（与 scripts/test.sh 一致）。旧钉版
       # v0.7.0 无法解析新 Go 工具链的 export data（internal error）。
       - run: go install honnef.co/go/tools/cmd/staticcheck@2026.2.2 && staticcheck ./...
