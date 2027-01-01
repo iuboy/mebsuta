@@ -12,6 +12,10 @@
   永不演进）。破坏性变更同样只递增 patch/rev，禁止自行升 minor/major。
 - 破坏性内容 MUST 在 CHANGELOG 对应小节逐条列出（知情记录，非兼容承诺）；
   发版在 CHANGELOG 定版并打 `v0.1.x-<rev>` 标签。
+- 分支模型（2027-01-01 起）：只在 `dev` 提交推送（push 即全量 CI 检查线）→
+  CI 全绿后 CHANGELOG 定版 → dev 定版 commit 打 `v0.1.x-<rev>` 标签 →
+  release.yml 标签门禁出 Release → `git merge --ff-only dev` 进 `main`
+  （发布快照线）；NEVER 直接向 `main` 提交开发内容，`dev` 永不删除/重置。
 - 目标版本号已被占用即视为重复：rev 向后延续至下一个未占用值，已发布版本
   号永不重用或覆盖。
 

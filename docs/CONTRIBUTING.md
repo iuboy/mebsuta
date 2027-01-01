@@ -18,8 +18,11 @@ testify require**、goroutine 归属注释等）。
 - **默认进行破坏性变更，无兼容要求**：除非维护者明确要求保持兼容，API
   破坏性调整不做兼容别名、不做迁移期、不升 minor——调用方随版本更新
   同步修正。
-- 发版流程：CHANGELOG 定版（patch 递增、rev 复位 0；同 patch 热修递增
-  rev）→ 打 `v0.1.x-<rev>` 标签推送 → release.yml 出 Release。
+- 分支与发版流程（2027-01-01 起）：只在 `dev` 提交推送（push 即全量 CI 检查
+  线）→ CI 全绿后 CHANGELOG 定版 → 在 dev 定版 commit 打 `v0.1.x-<rev>` 标签
+  → release.yml 在标签上重跑全量检查出 Release（定版节缺失即失败）→
+  `git merge --ff-only dev` 进 `main`（发布快照线，仅快进）；`dev` 完整保留，
+  永不删除/重置。详见 [VERSIONING.md](./VERSIONING.md)。
 - 目标版本号已被占用即视为重复：rev 向后延续至下一个未占用值，已发布版本
   号永不重用或覆盖。
 

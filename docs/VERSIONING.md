@@ -25,8 +25,18 @@ v0.1.<patch>-<rev>
 
 ## 发版流程
 
-1. CHANGELOG 定版（新变更 patch 递增、rev 复位 0；同 patch 热修递增 rev）。
-2. 打 `v0.1.x-<rev>` 标签推送 → release.yml 出 Release。
+分支模型（2027-01-01 起）：`dev` 是唯一开发分支，push 即全量 CI 检查线；
+`main` 是发布快照线，仅从 dev 快进（`--ff-only`），无独立开发；`dev` 完整
+保留，永不删除/重置。NEVER 直接向 `main` 提交开发内容。
+
+1. dev push 的 CI 全绿后，CHANGELOG 定版（新变更 patch 递增、rev 复位 0；
+   同 patch 热修递增 rev）——定版 commit 在 dev 上。
+2. 在该定版 commit 打 `v0.1.x-<rev>` 标签推送 → release.yml 在标签上重跑
+   全量检查（test/vet/gofmt/staticcheck/govulncheck），CHANGELOG 定版节
+   缺失即失败——Release 说明即取自定版节。
+3. Release 出齐后，`main` 快进到该定版 commit：
+   `git checkout main && git merge --ff-only dev && git push mebsuta main`。
+   热修走同一流程（dev 上修复、rev 递增），不设独立 hotfix 分支。
 
 ## 可安装版本
 
