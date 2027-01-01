@@ -1,0 +1,6 @@
+# 行尾归一：windows 检出（runner 的 core.autocrlf=true 或本地开发者）
+# 会把全部文本转成 CRLF，gofmt -s -l 视 CRLF 为需重排并列举全部 .go 文件，
+# gofmt 门禁因此在 windows 上恒失败。显式钉 LF；批处理脚本保持 CRLF。
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
